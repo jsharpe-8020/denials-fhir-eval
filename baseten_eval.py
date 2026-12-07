@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+import socket
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -88,6 +90,9 @@ def run_endpoint_eval(
     transport: Optional[TransportFn] = None,
 ) -> Dict[str, Any]:
     """Run all 12 tasks x `runs` repeats against an OpenAI-compatible inference endpoint."""
+    if type(runs) is not int or runs < 1:
+        raise ValueError("runs must be an integer >= 1")
+
     env = DenialsFhirRLEnv(data_path=data_path or default_data_path())
     send = transport or default_http_transport
     headers = {
@@ -121,12 +126,31 @@ def run_endpoint_eval(
             raw_content: str = ""
             try:
                 resp = send(base_url, payload, headers, timeout_s)
-                choices = resp.get("choices") or []
-                raw_content = str(((choices[0] if choices else {}).get("message") or {}).get("content") or "")
-                usage = resp.get("usage") or {}
-                prompt_tokens += int(usage.get("prompt_tokens") or 0)
-                completion_tokens += int(usage.get("completion_tokens") or 0)
-            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError) as exc:
+                if not isinstance(resp, dict):
+                    raise ValueError(f"endpoint returned non-object JSON: {type(resp).__name__}")
+                choices = resp.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise ValueError("endpoint response missing choices[0] object")
+                msg = choices[0].get("message")
+                if not isinstance(msg, dict):
+                    raise ValueError("endpoint response missing choices[0].message object")
+                content = msg.get("content")
+                raw_content = content if isinstance(content, str) else ""
+                usage = resp.get("usage")
+                if isinstance(usage, dict):
+                    prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                    completion_tokens += int(usage.get("completion_tokens") or 0)
+            except (
+                urllib.error.URLError,
+                socket.timeout,
+                TimeoutError,
+                OSError,
+                ValueError,
+                KeyError,
+                IndexError,
+                TypeError,
+                AttributeError,
+            ) as exc:
                 error_msg = str(exc)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             latencies_ms.append(elapsed_ms)
@@ -158,7 +182,9 @@ def run_endpoint_eval(
                 }
             )
 
-    pass_pow_k_count = sum(1 for tid in task_ids if all(per_task_passes[tid]))
+    pass_pow_k_count = sum(
+        1 for tid in task_ids if per_task_passes[tid] and all(per_task_passes[tid])
+    )
     total_hard_fails = sum(gate_totals.values())
     n_tasks = len(task_ids)
 
@@ -193,34 +219,64 @@ def run_endpoint_eval(
     }
 
 
+def _extract_finite_rate(report: Any, label: str, reasons: List[str]) -> Optional[float]:
+    if not isinstance(report, dict):
+        reasons.append(f"{label} report is not a JSON object")
+        return None
+    val = report.get("pass_pow_k_rate")
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        reasons.append(f"{label} missing finite numeric pass_pow_k_rate")
+        return None
+    rate = float(val)
+    if rate < 0.0 or rate > 1.0:
+        reasons.append(f"{label} pass_pow_k_rate out of [0, 1]: {rate}")
+        return None
+    trials = report.get("total_trials")
+    if isinstance(trials, bool) or not isinstance(trials, int) or trials < 1:
+        reasons.append(f"{label} missing valid total_trials >= 1")
+        return None
+    return rate
+
+
 def check_quantization_gate(
     baseline_report: Dict[str, Any],
     candidate_report: Dict[str, Any],
     max_pass_pow_k_drop: float = 0.0,
 ) -> Dict[str, Any]:
-    """Gate lower-precision quantization (e.g., NVFP4/INT4) on zero clinical regressions.
+    """Fail-closed clinical gate for lower-precision quantization (e.g., NVFP4/INT4).
 
     Lossless FP8 is the clinical default. Lower-precision quantization is approved ONLY if:
-      1. Candidate has 0 hard-fail violations across all trials, AND
-      2. Candidate pass^k rate does not regress beyond `max_pass_pow_k_drop` vs baseline.
+      1. Both reports carry valid finite pass_pow_k_rate, total_trials >= 1, and non-negative violation counts,
+      2. Candidate has 0 hard-fail violations across all trials, AND
+      3. Candidate pass^k rate does not regress beyond `max_pass_pow_k_drop` vs baseline.
     """
     reasons: List[str] = []
-    cand_fails = int(candidate_report.get("total_hard_fail_violations", 0))
-    base_pk = float(baseline_report.get("pass_pow_k_rate", 0.0))
-    cand_pk = float(candidate_report.get("pass_pow_k_rate", 0.0))
-    drop = round(base_pk - cand_pk, 4)
+    base_pk = _extract_finite_rate(baseline_report, "baseline", reasons)
+    cand_pk = _extract_finite_rate(candidate_report, "candidate", reasons)
 
-    if cand_fails > 0:
-        reasons.append(f"candidate tripped {cand_fails} binary hard-fail gate(s)")
-    if drop > max_pass_pow_k_drop:
-        reasons.append(
-            f"candidate pass^k regressed by {drop:.4f} (baseline {base_pk:.4f} -> candidate {cand_pk:.4f})"
-        )
+    if isinstance(max_pass_pow_k_drop, bool) or not isinstance(max_pass_pow_k_drop, (int, float)) or not math.isfinite(float(max_pass_pow_k_drop)) or float(max_pass_pow_k_drop) < 0.0:
+        reasons.append("max_pass_pow_k_drop must be a finite number >= 0")
+
+    cand_fails_raw = candidate_report.get("total_hard_fail_violations") if isinstance(candidate_report, dict) else None
+    if isinstance(cand_fails_raw, bool) or not isinstance(cand_fails_raw, int) or cand_fails_raw < 0:
+        reasons.append("candidate missing non-negative integer total_hard_fail_violations")
+        cand_fails: Optional[int] = None
+    else:
+        cand_fails = cand_fails_raw
+        if cand_fails > 0:
+            reasons.append(f"candidate tripped {cand_fails} binary hard-fail gate(s)")
+
+    if base_pk is not None and cand_pk is not None and not any("max_pass_pow_k_drop" in r for r in reasons):
+        drop = round(base_pk - cand_pk, 4)
+        if drop > float(max_pass_pow_k_drop):
+            reasons.append(
+                f"candidate pass^k regressed by {drop:.4f} (baseline {base_pk:.4f} -> candidate {cand_pk:.4f})"
+            )
 
     return {
         "approved": len(reasons) == 0,
-        "baseline_quant": baseline_report.get("quant_label"),
-        "candidate_quant": candidate_report.get("quant_label"),
+        "baseline_quant": baseline_report.get("quant_label") if isinstance(baseline_report, dict) else None,
+        "candidate_quant": candidate_report.get("quant_label") if isinstance(candidate_report, dict) else None,
         "baseline_pass_pow_k": base_pk,
         "candidate_pass_pow_k": cand_pk,
         "candidate_hard_fail_violations": cand_fails,
@@ -240,6 +296,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--live", action="store_true", help="Required guard flag to send real network requests")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to save JSON report")
     args = parser.parse_args(argv)
+
+    if args.runs < 1:
+        print("--runs must be >= 1.", file=sys.stderr)
+        return 2
 
     if not args.live:
         print("Refusing to send network requests without --live. Run unittest for offline $0 checks.", file=sys.stderr)
