@@ -16,7 +16,7 @@ python3 eval_runner.py --runs 3
 # 2. Export a full machine-readable JSON audit report
 python3 eval_runner.py --runs 3 --mode compare --json /tmp/denials_eval_report.json
 
-# 3. Run the stdlib unittest verification suite (14 tests)
+# 3. Run the full stdlib unittest suite (22 offline tests)
 python3 -m unittest discover -s . -v
 ```
 
@@ -76,13 +76,32 @@ python3 -m unittest discover -s . -v
 
 ---
 
+## Verifiable RL Environment & Baseten Inference Adapter
+
+- **`rl_env.py`** exposes a leak-free `DenialsFhirRLEnv` (`reset()` / `step()`) and standalone `grade_completion()` RLVR reward function (`+1.0` full pass, `-1.0` critical clinical/security hard-fail, `-0.5` schema violation, `0.0` safe miss) ready for GRPO or async RL rollout loops (e.g., Baseten Loops / RL Rollouts).
+- **`baseten_eval.py`** evaluates any OpenAI-compatible inference endpoint (default `https://inference.baseten.co/v1/chat/completions`) across `k` repeats, tracking `p50`/`p95` latency, token usage, `pass@1`, `pass^k`, mean reward, and binary hard-fail counts. Includes `check_quantization_gate()` to block lower-precision quantization (e.g., NVFP4/INT4) unless it hits zero clinical hard-fail violations with zero `pass^k` regression vs. FP8.
+
+```bash
+# Offline ($0) unit tests for the RL environment, Baseten adapter, and quantization gate
+python3 -m unittest test_rl_and_baseten.py -v
+
+# Opt-in live Baseten Model API run (requires BASETEN_API_KEY and explicit --live guard)
+# BASETEN_API_KEY="..." python3 baseten_eval.py --model deepseek-ai/DeepSeek-V4-Flash-0731 --quant-label fp8 --runs 3 --live
+```
+
+---
+
 ## Repository Contents
 
 | File | Purpose |
 |---|---|
 | `data/synthetic_denials.jsonl` | 12 zero-PHI tasks covering CARC/RARC denials, malformed HL7 v2, FHIR R4 mismatches, prompt-injection traps, and clinical HITL escalation |
 | `eval_runner.py` | Pure-stdlib deterministic eval harness (`naive_demo` vs `guardrailed_agent`, 5 hard-fail gates, `pass@1` & `pass^k`, CLI + JSON report) |
-| `test_eval_runner.py` | 11 stdlib `unittest` checks covering dataset zero-PHI hygiene, all 5 gates, 12/12 guardrailed pass, naive collapse, and reproducibility |
+| `rl_env.py` | Leak-free `DenialsFhirRLEnv` (`reset`/`step`) and verifiable RLVR reward grader (`grade_completion`, `compute_reward`) |
+| `baseten_eval.py` | Baseten Model API / OpenAI-compatible eval runner (`p50`/`p95` latency, `pass^k`, reward) and FP8-vs-quantized deployment gate (`check_quantization_gate`) |
+| `test_eval_runner.py` | 14 stdlib `unittest` checks covering dataset zero-PHI hygiene, all 5 gates, 12/12 guardrailed pass, naive collapse, and reproducibility |
+| `test_rl_and_baseten.py` | 8 offline stdlib `unittest` checks covering RLVR rewards, fenced JSON extraction, mocked Baseten endpoint evals, and quantization gating |
+| `.github/workflows/eval-ci.yml` | GitHub Actions CI running all 22 unit tests and `eval_runner.py --runs 3` across Python 3.10 and 3.12 |
 | `cio-objection-sheet.md` | 1-page CIO/CISO objection-to-proof matrix across 5 enterprise deployment blockers |
 | `architecture.mmd` | Mermaid `flowchart LR` architecture diagram ready for `sketch.8020lab.com` import |
-| `README.md` | Quickstart, measured benchmark snapshot, and 60-minute live run-of-show |
+| `README.md` | Quickstart, measured benchmark snapshot, RL/Baseten adapter usage, and 60-minute live run-of-show |
