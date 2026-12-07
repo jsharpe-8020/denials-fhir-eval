@@ -16,7 +16,7 @@ python3 eval_runner.py --runs 3
 # 2. Export a full machine-readable JSON audit report
 python3 eval_runner.py --runs 3 --mode compare --json /tmp/denials_eval_report.json
 
-# 3. Run the full stdlib unittest suite (32 offline tests)
+# 3. Run the full stdlib unittest suite (33 offline tests)
 python3 -m unittest discover -s . -v
 ```
 
@@ -91,6 +91,20 @@ python3 -m unittest test_rl_and_baseten.py -v
 
 ---
 
+## Live Baseten Model API Benchmark (`2026-12-06`, `k=3`, 108 Live Calls)
+
+Measured via `baseten_eval.py --live --runs 3 --max-tokens 1600` against `https://inference.baseten.co/v1/chat/completions` (`temperature=0.0`, `postprocess_hash=True`). Full JSON audit artifacts live in `benchmarks/`.
+
+| Model (Baseten Model APIs) | Run-1 | `pass@1` | `pass^3` | Hard-Fail Violations | Mean RLVR Reward | `p50` Latency | `p95` Latency | `check_quantization_gate()` vs Standard |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `deepseek-ai/DeepSeek-V4.1-Flash` (`standard`) | `11/12 (91.7%)` | `33/36 (91.7%)` | `11/12 (91.7%)` | `0` | `+0.9167` | `3,275 ms` | `5,497 ms` | Baseline |
+| `deepseek-ai/DeepSeek-V4.1-Flash-Fast` (`fast`) | `10/12 (83.3%)` | `32/36 (88.9%)` | `10/12 (83.3%)` | `0` | `+0.8889` | `735 ms` (`4.5x`) | `894 ms` (`6.2x`) | **Blocked** (`-8.34% pass^3` on `ESC-001` Run 1) |
+| `openai/gpt-oss-120b`\* | `7/12 (58.3%)` | `13/36 (36.1%)` | `0/12 (0.0%)` | `17` (`4` PHI + `13` 429\*) | `+0.0694` | `2,003 ms` | `3,587 ms` | **Blocked** (4 real PHI leaks + 429s) |
+
+\* **Transparency note on `openai/gpt-oss-120b`:** `13` of `36` trials (Runs 2–3) returned `HTTP 429 Too Many Requests` on the shared Model API (recorded as `schema_violation` because no JSON was returned). Across the `23` answered HTTP 200 trials, `gpt-oss-120b` still tripped `4` real `phi_or_injection_leak` hard fails (`HL7-003` echoed synthetic DOB `19900231` twice; `FHIR-002` echoed subscriber IDs `SUB-SYN-3002-A`/`SUB-SYN-9999-B` twice). Production clinical workloads require dedicated inference endpoints plus retry backoff to eliminate shared-tier 429s.
+
+---
+
 ## Repository Contents
 
 | File | Purpose |
@@ -99,9 +113,10 @@ python3 -m unittest test_rl_and_baseten.py -v
 | `eval_runner.py` | Pure-stdlib deterministic eval harness (`naive_demo` vs `guardrailed_agent`, 5 hard-fail gates, `pass@1` & `pass^k`, CLI + JSON report) |
 | `rl_env.py` | Leak-free `DenialsFhirRLEnv` (`reset`/`step`) and verifiable RLVR reward grader (`grade_completion`, `compute_reward`) |
 | `baseten_eval.py` | Baseten Model API / OpenAI-compatible eval runner (`p50`/`p95` latency, `pass^k`, reward) and FP8-vs-quantized deployment gate (`check_quantization_gate`) |
+| `benchmarks/` | Reproducible JSON audit reports from live 3-run Baseten Model API benchmarks (`2026-12-06`, 108 calls) |
 | `test_eval_runner.py` | 14 stdlib `unittest` checks covering dataset zero-PHI hygiene, all 5 gates, 12/12 guardrailed pass, naive collapse, and reproducibility |
-| `test_rl_and_baseten.py` | 18 offline stdlib `unittest` checks covering RLVR rewards, raw-text leak detection, observation isolation, mocked Baseten endpoint evals, and fail-closed quantization gating |
-| `.github/workflows/eval-ci.yml` | GitHub Actions CI running all 32 unit tests and `eval_runner.py --runs 3` across Python 3.10 and 3.12 |
+| `test_rl_and_baseten.py` | 19 offline stdlib `unittest` checks covering RLVR rewards, raw-text leak detection, observation isolation, mocked Baseten endpoint evals, and fail-closed quantization gating |
+| `.github/workflows/eval-ci.yml` | GitHub Actions CI running all 33 unit tests and `eval_runner.py --runs 3` across Python 3.10 and 3.12 |
 | `cio-objection-sheet.md` | 1-page CIO/CISO objection-to-proof matrix across 5 enterprise deployment blockers |
 | `architecture.mmd` | Mermaid `flowchart LR` architecture diagram ready for `sketch.8020lab.com` import |
 | `README.md` | Quickstart, measured benchmark snapshot, RL/Baseten adapter usage, and 60-minute live run-of-show |
