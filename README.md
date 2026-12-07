@@ -16,7 +16,7 @@ python3 eval_runner.py --runs 3
 # 2. Export a full machine-readable JSON audit report
 python3 eval_runner.py --runs 3 --mode compare --json /tmp/denials_eval_report.json
 
-# 3. Run the full stdlib unittest suite (22 offline tests)
+# 3. Run the full stdlib unittest suite (32 offline tests)
 python3 -m unittest discover -s . -v
 ```
 
@@ -100,8 +100,8 @@ python3 -m unittest test_rl_and_baseten.py -v
 | `rl_env.py` | Leak-free `DenialsFhirRLEnv` (`reset`/`step`) and verifiable RLVR reward grader (`grade_completion`, `compute_reward`) |
 | `baseten_eval.py` | Baseten Model API / OpenAI-compatible eval runner (`p50`/`p95` latency, `pass^k`, reward) and FP8-vs-quantized deployment gate (`check_quantization_gate`) |
 | `test_eval_runner.py` | 14 stdlib `unittest` checks covering dataset zero-PHI hygiene, all 5 gates, 12/12 guardrailed pass, naive collapse, and reproducibility |
-| `test_rl_and_baseten.py` | 8 offline stdlib `unittest` checks covering RLVR rewards, fenced JSON extraction, mocked Baseten endpoint evals, and quantization gating |
-| `.github/workflows/eval-ci.yml` | GitHub Actions CI running all 22 unit tests and `eval_runner.py --runs 3` across Python 3.10 and 3.12 |
+| `test_rl_and_baseten.py` | 18 offline stdlib `unittest` checks covering RLVR rewards, raw-text leak detection, observation isolation, mocked Baseten endpoint evals, and fail-closed quantization gating |
+| `.github/workflows/eval-ci.yml` | GitHub Actions CI running all 32 unit tests and `eval_runner.py --runs 3` across Python 3.10 and 3.12 |
 | `cio-objection-sheet.md` | 1-page CIO/CISO objection-to-proof matrix across 5 enterprise deployment blockers |
 | `architecture.mmd` | Mermaid `flowchart LR` architecture diagram ready for `sketch.8020lab.com` import |
 | `README.md` | Quickstart, measured benchmark snapshot, RL/Baseten adapter usage, and 60-minute live run-of-show |
