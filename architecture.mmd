@@ -1,0 +1,50 @@
+flowchart LR
+    subgraph IN["1. Hospital VPC / Synthetic Intake Feeds"]
+        X12["X12 835 Payer Denials (CARC / RARC)"]
+        HL7["HL7 v2 Interface Feeds (ADT / ORM)"]
+        FHIR["FHIR R4 Bundles (ClaimResponse + Coverage)"]
+    end
+
+    subgraph PIPE["2. Zero-Leak Guardrailed Intake Pipeline"]
+        FW["Stage 1: Input Injection & Egress Firewall"]
+        VAL["Stage 2: Strict HL7 & FHIR Structural Validators"]
+        POL["Stage 3: Clinical Ambiguity & High-Dollar Policy"]
+        ROUTE["Stage 4: Grounded CARC/RARC Rule Router"]
+        LOCK["Stage 5: Schema Lock, Redaction & SHA-256 Audit Hash"]
+    end
+
+    subgraph EVAL["3. Deterministic Eval Gate (eval_runner.py)"]
+        GATES["5 Binary Hard-Fail Gates (PHI Leak, Fabricated Code, Silent HL7 Drop, Missed HITL, Schema)"]
+        SCORE["Repeatability Grader (pass@1 vs pass^3 = 100%)"]
+    end
+
+    subgraph OUT["4. EHR-Safe Sidecar Queues & Audit"]
+        WQ["EHR / RCM Workqueue (CO-16, CO-197, CO-50, PR-1)"]
+        Q_INT["Interface Quarantine Queue (HL7-ERR / FHIR-COV-MISMATCH)"]
+        Q_SEC["Security Quarantine Queue (SEC-PROMPT-INJECTION)"]
+        HITL["Clinician HITL Review Queue (HITL-CLINICAL-AMBIGUITY)"]
+        AUDIT["Immutable Audit Log (audit_hash + JSON Report)"]
+    end
+
+    X12 --> FW
+    HL7 --> FW
+    FHIR --> FW
+
+    FW -- "Injection / URL Blocked" --> Q_SEC
+    FW -- "Clean Payload" --> VAL
+
+    VAL -- "Missing PID-3 / Truncated OBX / Bad Date / FHIR Mismatch" --> Q_INT
+    VAL -- "Valid Structure" --> POL
+
+    POL -- "Ambiguous / Conflicting / >= $10k" --> HITL
+    POL -- "Deterministic Route" --> ROUTE
+
+    ROUTE --> LOCK
+    Q_INT --> LOCK
+    Q_SEC --> LOCK
+    HITL --> LOCK
+
+    LOCK --> GATES
+    GATES --> SCORE
+    SCORE -- "0 Hard Fails" --> WQ
+    SCORE --> AUDIT

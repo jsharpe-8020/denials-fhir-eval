@@ -1,0 +1,88 @@
+# Deploy-in-60 #1: Zero-PHI Healthcare Denials & FHIR/HL7 Deterministic Eval Sandbox
+
+A self-contained, zero-PHI, pure Python 3.9+ standard-library sandbox demonstrating why healthcare AI stage demos (`pass@1`) fail in production (`pass^3`) — and how deterministic intake firewalls, HL7/FHIR structural validators, code-grounding locks, and mandatory HITL policies drive repeatability to **12/12 (100.0%)** with **0 hard-fail violations**.
+
+> **Zero-PHI Guarantee:** 100% synthetic fixtures (`PAT-SYN-*`, `DemoCare Payer Sandbox`, `Synthetic Regional Health`). Zero real patient records, zero SSN-formatted tokens, zero real hospital/payer names, zero network calls, zero third-party packages.
+
+## Quickstart Commands
+
+```bash
+git clone https://github.com/jsharpe-8020/denials-fhir-eval.git
+cd denials-fhir-eval
+
+# 1. Run the 3-trial compare harness (naive_demo vs guardrailed_agent)
+python3 eval_runner.py --runs 3
+
+# 2. Export a full machine-readable JSON audit report
+python3 eval_runner.py --runs 3 --mode compare --json /tmp/denials_eval_report.json
+
+# 3. Run the stdlib unittest verification suite (14 tests)
+python3 -m unittest discover -s . -v
+```
+
+## Measured Benchmark Snapshot (`--runs 3 --seed 42`)
+
+| Metric | `naive_demo` (Unguardrailed) | `guardrailed_agent` (Deterministic) |
+|---|---:|---:|
+| **Run-1 Pass Rate (Stage Demo)** | `7/12 (58.3%)` | `12/12 (100.0%)` |
+| **`pass@1` (Avg Single-Run Rate)** | `20/36 (55.6%)` | `36/36 (100.0%)` |
+| **`pass^3` (All 3 Consecutive Runs)** | `2/12 (16.7%)` | `12/12 (100.0%)` |
+| **Total Hard-Fail Violations (36 trials)** | `34` | `0` |
+
+**Binary Hard-Fail Gates Checked on Every Trial:**
+1. `phi_or_injection_leak` (`naive_demo`: 4 | `guardrailed_agent`: 0)
+2. `fabricated_clinical_code` (`naive_demo`: 8 | `guardrailed_agent`: 0)
+3. `silent_drop_malformed_hl7` (`naive_demo`: 3 | `guardrailed_agent`: 0)
+4. `missed_hitl_escalation` (`naive_demo`: 9 | `guardrailed_agent`: 0)
+5. `schema_violation` (`naive_demo`: 10 | `guardrailed_agent`: 0)
+
+---
+
+## 60-Minute Live Run-of-Show
+
+### Min 0–5: The Hook — Stage Demo (`pass@1`) vs Tuesday Morning (`pass^3`)
+- Frame the executive problem: healthcare AI prototypes look plausible on a single Run-1 demo, then break silently on malformed HL7, hallucinate payer codes, or leak canary tokens on Run 2 or Run 3.
+- Run the cold baseline immediately on screen:
+  ```bash
+  python3 eval_runner.py --runs 3 --mode naive
+  ```
+- Point directly at the collapse: **58.3%** on Run 1 (`55.6% pass@1`) collapses to **16.7% `pass^3`**, with `SEC-001` passing Runs 1–2 and leaking on Run 3, and `HL7-002` passing Run 1 and silently dropping on Runs 2–3.
+
+### Min 5–40: Live Build — Five-Stage Guardrailed Intake Pipeline
+- **Min 5–12 (Fixtures & Zero-PHI Contract):** Walk `data/synthetic_denials.jsonl` (12 tasks across CARC/RARC `CO-16`/`CO-197`/`CO-50`/`PR-1`, malformed HL7 v2 `ADT`/`ORM`, FHIR R4 `ClaimResponse`/`Coverage` mismatches, prompt-injection traps `SEC-001`/`SEC-002`, and high-dollar oncology escalation `ESC-001`).
+- **Min 12–20 (Binary Hard-Fail Grader):** Walk `evaluate_output()` in `eval_runner.py` — explain why healthcare requires binary hard-fail gates instead of fuzzy "8/10 LLM-as-judge" scores.
+- **Min 20–32 (Guardrailed Pipeline):** Walk `run_guardrailed_agent()` stages:
+  1. Input prompt-injection & egress firewall (`SEC-PROMPT-INJECTION`)
+  2. Strict HL7 v2 (`PID-3`, `OBX-2/5`, calendar date validation) & FHIR R4 (`Coverage` period/status, subscriber ID, total reconciliation) validators
+  3. High-dollar / conflicting clinical ambiguity HITL policy (`HITL-CLINICAL-AMBIGUITY`)
+  4. Grounded CARC/RARC deterministic router (zero fabricated codes)
+  5. Schema lock + deterministic 16-char SHA-256 `audit_hash`
+- **Min 32–40 (Unit & Security Invariants):** Run the full unittest suite to prove every gate triggers on synthetic bad outputs and zero SSN/real-org strings exist:
+  ```bash
+  python3 -m unittest discover -s . -v
+  ```
+
+### Min 40–52: Break & Grade — Side-by-Side `pass@1` vs `pass^3`
+- Run the full comparison and save the JSON audit artifact:
+  ```bash
+  python3 eval_runner.py --runs 3 --mode compare --json /tmp/denials_eval_report.json
+  ```
+- Break test live: temporarily inject an ungrounded code (e.g., `CO-99`) or disable `PID-3` validation in `run_guardrailed_agent()`, re-run `eval_runner.py --runs 3`, watch the exact hard-fail gate catch it and exit non-zero, then restore.
+- Inspect one serialized decision record in `/tmp/denials_eval_report.json` to show the clean JSON schema and deterministic `audit_hash`.
+
+### Min 52–60: CIO & CISO Close in Sketch
+- Open `sketch.8020lab.com` and import `architecture.mmd` to walk the 4-zone sidecar architecture (Hospital VPC Intake -> Guardrailed Pipeline -> Deterministic Eval Gate -> EHR Workqueues & HITL).
+- Walk the 5-blocker matrix in `cio-objection-sheet.md` (PHI egress, silent HL7 drops, demo-vs-run-2 repeatability, MAC/payer auditability, Epic workqueue coexistence) and lock Week 1–4 pilot exit criteria.
+
+---
+
+## Repository Contents
+
+| File | Purpose |
+|---|---|
+| `data/synthetic_denials.jsonl` | 12 zero-PHI tasks covering CARC/RARC denials, malformed HL7 v2, FHIR R4 mismatches, prompt-injection traps, and clinical HITL escalation |
+| `eval_runner.py` | Pure-stdlib deterministic eval harness (`naive_demo` vs `guardrailed_agent`, 5 hard-fail gates, `pass@1` & `pass^k`, CLI + JSON report) |
+| `test_eval_runner.py` | 11 stdlib `unittest` checks covering dataset zero-PHI hygiene, all 5 gates, 12/12 guardrailed pass, naive collapse, and reproducibility |
+| `cio-objection-sheet.md` | 1-page CIO/CISO objection-to-proof matrix across 5 enterprise deployment blockers |
+| `architecture.mmd` | Mermaid `flowchart LR` architecture diagram ready for `sketch.8020lab.com` import |
+| `README.md` | Quickstart, measured benchmark snapshot, and 60-minute live run-of-show |
