@@ -83,8 +83,8 @@ def run_endpoint_eval(
     base_url: str = DEFAULT_BASETEN_BASE_URL,
     quant_label: str = "fp8",
     temperature: float = 0.0,
-    max_tokens: int = 400,
-    timeout_s: float = 30.0,
+    max_tokens: int = 1600,
+    timeout_s: float = 45.0,
     postprocess_hash: bool = True,
     data_path: Optional[Path] = None,
     transport: Optional[TransportFn] = None,
@@ -292,6 +292,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--base-url", default=DEFAULT_BASETEN_BASE_URL, help="OpenAI-compatible chat completions URL")
     parser.add_argument("--quant-label", default="fp8", help="Precision/quantization label (e.g. fp8, nvfp4)")
     parser.add_argument("--runs", type=int, default=3, help="Number of repeat trials per task (default: 3)")
+    parser.add_argument("--max-tokens", type=int, default=1600, help="Max completion tokens per trial (default: 1600)")
     parser.add_argument("--strict-hash", action="store_true", help="Require model to emit SHA-256 audit_hash directly")
     parser.add_argument("--live", action="store_true", help="Required guard flag to send real network requests")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to save JSON report")
@@ -299,6 +300,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.runs < 1:
         print("--runs must be >= 1.", file=sys.stderr)
+        return 2
+    if args.max_tokens < 1:
+        print("--max-tokens must be >= 1.", file=sys.stderr)
         return 2
 
     if not args.live:
@@ -316,6 +320,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         runs=args.runs,
         base_url=args.base_url,
         quant_label=args.quant_label,
+        max_tokens=args.max_tokens,
         postprocess_hash=not args.strict_hash,
     )
     if args.json_out:

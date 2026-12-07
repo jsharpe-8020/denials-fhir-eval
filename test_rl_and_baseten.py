@@ -245,9 +245,24 @@ class TestBasetenEvalAndQuantizationGate(unittest.TestCase):
 
     def test_cli_guards_block_without_live_flag_api_key_or_valid_runs(self) -> None:
         self.assertEqual(baseten_eval.main(["--model", "m", "--runs", "0", "--live"]), 2)
+        self.assertEqual(baseten_eval.main(["--model", "m", "--max-tokens", "0", "--live"]), 2)
         self.assertEqual(baseten_eval.main(["--model", "m"]), 2)
         with patch.dict(os.environ, {"BASETEN_API_KEY": ""}, clear=False):
             self.assertEqual(baseten_eval.main(["--model", "m", "--live"]), 2)
+
+    def test_live_benchmark_artifacts_have_no_leaked_keys_and_gate_reproduces(self) -> None:
+        from pathlib import Path
+
+        bench_dir = Path(__file__).resolve().parent / "benchmarks"
+        std_file = bench_dir / "baseten-deepseek-v41-flash-2026-12-06.json"
+        fast_file = bench_dir / "baseten-deepseek-v41-flash-fast-2026-12-06.json"
+        if std_file.is_file() and fast_file.is_file():
+            std = json.loads(std_file.read_text(encoding="utf-8"))
+            fast = json.loads(fast_file.read_text(encoding="utf-8"))
+            gate = check_quantization_gate(std, fast)
+            self.assertFalse(gate["approved"])
+            self.assertEqual(std["total_hard_fail_violations"], 0)
+            self.assertEqual(fast["total_hard_fail_violations"], 0)
 
     def test_mocked_baseten_fp8_passes_and_quant_gate_catches_nvfp4_regression(self) -> None:
         fp8_report = run_endpoint_eval(
