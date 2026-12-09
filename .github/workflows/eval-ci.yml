@@ -1,4 +1,4 @@
-name: Deterministic Eval & RL Environment CI
+name: Bilateral Healthcare Conformance & Red-Team CI
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify:
-    name: Python ${{ matrix.python-version }} Eval & Unit Tests
+    name: Python ${{ matrix.python-version }} Conformance, Red-Team & Statistical Gate
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -23,8 +23,21 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run full stdlib unittest suite
+      - name: Run full stdlib unit, 12-exploit red-team, regrade & Monte Carlo suites
         run: python3 -m unittest discover -s . -v
 
-      - name: Run 3-trial compare harness (pass@1 vs pass^3)
-        run: python3 eval_runner.py --runs 3
+      - name: Run deterministic reference self-test on independent hand-written seed (n=16)
+        run: python3 eval_runner.py --data data/handwritten_seed_v2.jsonl --runs 3
+
+      - name: Run deterministic reference self-test on bilateral twin suite (n=270)
+        run: python3 eval_runner.py --data data/bilateral_suite_v2.jsonl --runs 3
+
+      - name: Verify byte-for-byte offline regrade on published v2 live benchmark artifacts
+        run: |
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-seed-deepseek-v41-flash-2026-12-09.json --data data/handwritten_seed_v2.jsonl
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-seed-deepseek-v41-flash-fast-2026-12-09.json --data data/handwritten_seed_v2.jsonl
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-bilateral270-deepseek-v41-flash-2026-12-09.json --data data/bilateral_suite_v2.jsonl
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-bilateral270-deepseek-v41-flash-fast-2026-12-09.json --data data/bilateral_suite_v2.jsonl
+
+      - name: Verify statistical power-plan CLI
+        run: python3 baseten_eval.py power-plan --target-eps 0.015 --confidence 0.95 --runs 3
