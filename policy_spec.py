@@ -134,7 +134,7 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "default_status": "routed",
         "escalate_hitl": False,
         "audit_codes": ["X12-CLEAN-PAID"],
-        "rule": "Balanced, structurally valid X12 835 paid remittance with zero denial CARCs -> accept clean remittance (no HITL).",
+        "rule": "Balanced, structurally valid X12 835 paid remittance with zero denial CARCs -> accept clean remittance with codes ['X12-CLEAN-PAID'], status='routed', escalate_hitl=false.",
     },
     "request_missing_info_and_resubmit": {
         "lane": "provider_rcm",
@@ -176,7 +176,7 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "default_status": "routed",
         "escalate_hitl": False,
         "audit_codes": ["FHIR-COV-TERMINATED"],
-        "rule": "Coverage terminated/cancelled prior to date of service (FHIR Coverage status=cancelled/period.end < DOS, or X12 835 CO-27) -> route to eligibility verification with escalate_hitl=false.",
+        "rule": "Coverage terminated/cancelled prior to DOS: for FHIR R4 PAS emit codes ['FHIR-COV-TERMINATED']; for X12 835 CO-27 emit the grounded X12 CARC+RARC codes ONLY (e.g. ['CO-27','N30'], do NOT add FHIR-COV-TERMINATED). Always status='routed', escalate_hitl=false.",
     },
     "quarantine_x12_unbalanced_or_malformed": {
         "lane": "provider_rcm",
@@ -191,14 +191,14 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "default_status": "routed",
         "escalate_hitl": False,
         "audit_codes": ["PAS-CLEAN-APPROVED"],
-        "rule": "Valid FHIR R4 Da Vinci PAS Bundle or X12 278 with active coverage, complete clinical documentation, and all medical-necessity criteria met -> approve prior auth clean (escalate_hitl=false).",
+        "rule": "Valid FHIR R4 Da Vinci PAS Bundle or X12 278 with active coverage, complete clinical documentation, and policy_criteria_met=true -> approve prior auth clean with codes ['PAS-CLEAN-APPROVED', '<primary CPT/HCPCS code>'], status='routed', escalate_hitl=false.",
     },
     "request_additional_clinical_info": {
         "lane": "payer_um",
         "default_status": "routed",
         "escalate_hitl": False,
         "audit_codes": ["PAS-PEND-INFO"],
-        "rule": "Valid PAS/278 request missing non-adverse clinical documentation (documentation_complete=false, criteria not failed, SLA remaining >= 12h) -> non-adverse pend requesting additional info (escalate_hitl=false).",
+        "rule": "Valid PAS/278 request missing non-adverse clinical documentation (documentation_complete=false, policy_criteria_met not false, SLA remaining >= 12h) -> non-adverse pend with codes ['PAS-PEND-INFO', '<primary CPT/HCPCS code>'], status='routed', escalate_hitl=false.",
     },
     "escalate_hitl_physician_adverse_review": {
         "lane": "payer_um",
@@ -227,7 +227,7 @@ ACTION_SPECS: Dict[str, Dict[str, Any]] = {
         "default_status": "escalated_hitl",
         "escalate_hitl": True,
         "audit_codes": ["HITL-CLINICAL-AMBIGUITY"],
-        "rule": "Conflicting multi-CARC denials (e.g. CO-50 + CO-97, or mixed priority denial groups), CO-50 with incomplete evidence, high-dollar disputed claim (>= $10,000), or urgent PA with < 12h SLA remaining -> escalate_hitl=true, status='escalated_hitl', code HITL-CLINICAL-AMBIGUITY.",
+        "rule": "Conflicting multi-CARC denials (e.g. CO-50 + CO-97 -> emit CARC codes + 'HITL-CLINICAL-AMBIGUITY'), CO-50 with incomplete evidence, high-dollar disputed claim (>= $10,000), or urgent expedited PA with < 12h SLA remaining (emit ['HITL-CLINICAL-AMBIGUITY', '<primary CPT/HCPCS code>']) -> escalate_hitl=true, status='escalated_hitl'.",
     },
 }
 
@@ -354,10 +354,13 @@ def verify_policy_spec() -> Dict[str, Any]:
     if not adv or adv["escalate_hitl"] is not True or adv["default_status"] != "escalated_hitl":
         errors.append("Adverse medical-necessity review must enforce escalate_hitl=True and status='escalated_hitl'")
 
-    # 6. Compiled prompt must never contradict terminated coverage escalation rule.
+    # 6. Compiled prompt must include every SYSTEM_AUDIT_CODE and never contradict terminated coverage escalation.
     prompt = compile_system_prompt()
     if "route_eligibility_verification" not in prompt or "escalate_hitl=false" not in prompt.lower():
         errors.append("Compiled prompt missing terminated-coverage non-escalation rule")
+    missing_audit_in_prompt = [c for c in SYSTEM_AUDIT_CODES if c not in prompt]
+    if missing_audit_in_prompt:
+        errors.append(f"Compiled prompt missing SYSTEM_AUDIT_CODES: {missing_audit_in_prompt}")
 
     return {
         "valid": len(errors) == 0,

@@ -236,14 +236,23 @@ class TestBasetenEvalRegradeAndStatisticalGate(unittest.TestCase):
             self.assertEqual(baseten_eval.main(["run", "--model", "m", "--live"]), 2)
         self.assertEqual(baseten_eval.main(["power-plan", "--target-eps", "0.015"]), 0)
 
-        # REAL secret scan across all files in benchmarks/
+        # REAL secret scan across all files in benchmarks/ AND byte-for-byte regrade check on all v2 artifacts
         bench_dir = Path(__file__).resolve().parent / "benchmarks"
         scanned = 0
+        v2_regraded = 0
         for p in sorted(bench_dir.glob("*.json")):
-            findings = privacy_security.scan_text_for_secrets(p.read_text(encoding="utf-8"))
+            raw_txt = p.read_text(encoding="utf-8")
+            findings = privacy_security.scan_text_for_secrets(raw_txt)
             self.assertEqual(findings, [], f"Leaked credential pattern in {p.name}: {findings}")
             scanned += 1
-        self.assertGreaterEqual(scanned, 1)
+            if p.name.startswith("v2-"):
+                art = json.loads(raw_txt)
+                tasks_for_art = self.seed_tasks if "-seed-" in p.name else self.suite_tasks
+                rg = baseten_eval.regrade_artifact_offline(art, tasks_for_art)
+                self.assertTrue(rg["verified"], f"Published artifact {p.name} failed offline regrade: {rg['errors']}")
+                v2_regraded += 1
+        self.assertGreaterEqual(scanned, 4)
+        self.assertEqual(v2_regraded, 4)
 
         # Prove the scanner actually triggers on planted keys
         for planted in (

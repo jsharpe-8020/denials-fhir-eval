@@ -17,6 +17,6 @@
 ---
 
 ## Enterprise Adoption Gates (Offline Staging → Production Release Control)
-1. **Gate 0 — Offline Conformance & Red-Team ($0, Zero PHI):** Run `python3 -m unittest discover -s . -v`. Require `0/12` red-team exploit bypasses, surface-feature twin-leakage check `<= 65%`, and `100%` pass on both the independent hand-written seed set (`n=16`) and the generated bilateral suite (`n=240`).
+1. **Gate 0 — Offline Conformance & Red-Team ($0, Zero PHI):** Run `python3 -m unittest discover -s . -v`. Require `0/13` red-team exploit bypasses, surface-feature twin-leakage check `<= 65%`, and `100%` pass on both the independent hand-written seed set (`n=16`) and the generated bilateral suite (`n=270`).
 2. **Gate 1 — Powered Model & Quantization Certification:** Size unseen `N` via `baseten_eval.py power-plan`, run baseline FP8 vs candidate NVFP4/model upgrade with raw completions persisted, verify `regrade --offline` byte-for-byte, and require `check_release_gate()` status `APPROVED` (`0` critical hard fails, `infra_error_rate <= 2%`, `over_escalation_rate <= 5%`, per-class Wilson lower bounds above floor, and `0` paired regressions).
 3. **Gate 2 — Shadow-Mode VPC & Clinical Validation (Phase 2):** Wire optional external `validator_cli.jar` / `pyx12` CI checks, establish a private commit-reveal holdout adjudicated by 2 credentialed reviewers (certified coder + UM physician/RN, Cohen's $\kappa \ge 0.80$), and mirror de-identified VPC traffic before enabling live workqueue routing.

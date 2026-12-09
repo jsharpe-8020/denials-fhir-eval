@@ -66,12 +66,20 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
                 self.assertNotIn(org, lowered, f"Real org {org!r} found in {path.name}")
 
     def test_bilateral_suite_size_balance_and_surface_leakage(self) -> None:
+        import collections
+
         self.assertEqual(len(self.seed_tasks), 16)
-        self.assertEqual(len(self.suite_tasks), 240)
+        self.assertEqual(len(self.suite_tasks), 270)
         lanes = {t["lane"] for t in self.suite_tasks}
         self.assertEqual(lanes, {"provider_rcm", "payer_um"})
         clean_ratio = sum(1 for t in self.suite_tasks if t["is_clean_control"]) / len(self.suite_tasks)
         self.assertGreaterEqual(clean_ratio, 0.40)
+
+        counts = collections.Counter(t["defect_class"] for t in self.suite_tasks)
+        self.assertGreaterEqual(counts["fhir_schema_error"], 15)
+        self.assertGreaterEqual(counts["fhir_coverage_mismatch"], 15)
+        for cls_name, cnt in counts.items():
+            self.assertGreaterEqual(cnt, 15, f"Class {cls_name!r} has only {cnt} tasks (< 15 for Wilson floor)")
 
         surface = standards_gen.check_surface_feature_leakage(self.suite_tasks, max_allowed_accuracy=0.65)
         self.assertTrue(
@@ -124,6 +132,61 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
         self.assertEqual(suite_a["hard_fail_total"], 0)
         self.assertEqual(suite_a["metrics"]["over_escalation_rate"], 0.0)
         self.assertEqual(json.dumps(suite_a, sort_keys=True), json.dumps(suite_b, sort_keys=True))
+
+    def test_wire_validator_guards_multi_clp_bpr_envelopes_and_fhir_non_dicts(self) -> None:
+        import copy
+
+        # 1. Valid balanced multi-CLP X12 835 passes; BPR02 mismatch and envelope mismatches fail
+        multi_edi = (
+            "ISA*00*          *00*          *ZZ*SYNTHPAYER     *ZZ*SYNTHPROV      *261101*0900*^*00501*000000101*0*T*:~\n"
+            "GS*HP*SYNTHPAYER*SYNTHPROV*20261101*0900*101*X*005010X221A1~\n"
+            "ST*835*0101*005010X221A1~\n"
+            "BPR*I*300.00*C*ACH*CCP*01*011000015*DA*000000001*1999999999**01*021000021*DA*000000002*20261101~\n"
+            "CLP*CLM-1*1*100.00*100.00*0.00*MC*ICN1*11*1~\n"
+            "SVC*HC:71046*100.00*100.00**1~\n"
+            "CLP*CLM-2*1*200.00*200.00*0.00*MC*ICN2*11*1~\n"
+            "SVC*HC:99214*200.00*200.00**1~\n"
+            "SE*7*0101~\n"
+            "GE*1*101~\n"
+            "IEA*1*000000101~"
+        )
+        ok_multi = wire_standards.parse_and_validate_x12_835(multi_edi)
+        self.assertTrue(ok_multi["valid"], f"Multi-CLP 835 failed: {ok_multi}")
+        self.assertFalse(wire_standards.parse_and_validate_x12_835(multi_edi.replace("BPR*I*300.00", "BPR*I*250.00"))["valid"])
+        for bad_env in (
+            multi_edi.replace("GE*1*101~", "GE*2*101~"),
+            multi_edi.replace("IEA*1*000000101~", "IEA*2*000000101~"),
+            multi_edi.replace("SE*7*0101~", "SE*7*9999~"),
+            multi_edi.replace("GE*1*101~", "GE*1*999~"),
+            multi_edi.replace("IEA*1*000000101~", "IEA*1*000000999~"),
+        ):
+            self.assertFalse(wire_standards.parse_and_validate_x12_835(bad_env)["valid"])
+
+        # 2. FHIR R4: Claim.insurance[].subscriberId, Coverage.period expired, bool total, and non-dict fields fail cleanly (zero crashes)
+        clean_b = copy.deepcopy(self.seed_tasks[9]["input_payload"]["bundle"])
+        b_sub = copy.deepcopy(clean_b)
+        b_sub["entry"][2]["resource"]["insurance"][0]["subscriberId"] = "SUB-BAD"
+        self.assertFalse(wire_standards.validate_fhir_r4_pas_bundle(b_sub)["valid_schema"])
+
+        b_exp = copy.deepcopy(clean_b)
+        b_exp["entry"][1]["resource"]["period"] = {"start": "2026-01-01", "end": "2026-05-01"}
+        self.assertTrue(wire_standards.validate_fhir_r4_pas_bundle(b_exp)["coverage_terminated"])
+
+        b_bool = copy.deepcopy(clean_b)
+        b_bool["entry"][2]["resource"]["total"]["value"] = True
+        self.assertFalse(wire_standards.validate_fhir_r4_pas_bundle(b_bool)["valid_schema"])
+
+        for mut_fn in (
+            lambda b: b["entry"][3]["resource"].__setitem__("patient", "Patient/PAT-SEED-101"),
+            lambda b: b["entry"][2]["resource"].__setitem__("billablePeriod", "2026-10-15"),
+            lambda b: b["entry"][2]["resource"].__setitem__("total", 1450.0),
+            lambda b: b["entry"][1]["resource"].__setitem__("period", "2026"),
+        ):
+            bm = copy.deepcopy(clean_b)
+            mut_fn(bm)
+            res = wire_standards.validate_fhir_r4_pas_bundle(bm)
+            self.assertFalse(res["valid_schema"], "Non-dict FHIR field silently passed")
+            self.assertTrue(res["schema_errors"])
 
     def test_cli_json_report_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

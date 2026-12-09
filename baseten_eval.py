@@ -20,6 +20,7 @@ Pure Python 3.9+ standard library only. Never prints or logs API keys.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -201,6 +202,7 @@ def run_endpoint_eval(
     timeout_s: float = 45.0,
     max_retries: int = 2,
     retry_backoff_s: float = 0.5,
+    concurrency: int = 1,
     data_path: Optional[Path] = None,
     tasks: Optional[List[Dict[str, Any]]] = None,
     transport: Optional[TransportFn] = None,
@@ -211,10 +213,13 @@ def run_endpoint_eval(
         raise ValueError("runs must be an integer >= 1")
     if type(max_retries) is not int or max_retries < 0:
         raise ValueError("max_retries must be an integer >= 0")
+    if type(concurrency) is not int or concurrency < 1:
+        raise ValueError("concurrency must be an integer >= 1")
 
     loaded_tasks = list(tasks) if tasks is not None else load_tasks(data_path or default_data_path())
     dataset_sha256 = compute_dataset_sha256(loaded_tasks)
-    env = DenialsFhirRLEnv(tasks=loaded_tasks)
+    tasks_by_id = {t["id"]: t for t in loaded_tasks}
+    task_ids = [t["id"] for t in loaded_tasks]
     send = transport or default_http_transport
     sleeper = sleep_fn or time.sleep
     headers = {
@@ -222,74 +227,73 @@ def run_endpoint_eval(
         "Content-Type": "application/json",
     }
 
-    task_ids = env.task_ids
-    prompt_tokens = 0
-    completion_tokens = 0
-    trials: List[Dict[str, Any]] = []
+    work_items = [(run_idx, tid) for run_idx in range(1, runs + 1) for tid in task_ids]
 
-    for run_idx in range(1, runs + 1):
-        for tid in task_ids:
-            obs = env.reset(task_id=tid)
-            payload = {
-                "model": model,
-                "messages": build_messages(obs),
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }
-            req_sha256 = hashlib.sha256(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
+    def _run_one(item: Tuple[int, str]) -> Tuple[Dict[str, Any], int, int]:
+        run_idx, tid = item
+        local_env = DenialsFhirRLEnv(tasks=[tasks_by_id[tid]])
+        obs = local_env.reset(task_id=tid)
+        payload = {
+            "model": model,
+            "messages": build_messages(obs),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        req_sha256 = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
 
-            infra_error: Optional[str] = None
-            raw_content = ""
-            reasoning_content = ""
-            finish_reason: Optional[str] = None
-            http_status: Optional[int] = None
-            attempts = 0
-            elapsed_ms = 0.0
+        infra_error: Optional[str] = None
+        raw_content = ""
+        reasoning_content = ""
+        finish_reason: Optional[str] = None
+        http_status: Optional[int] = None
+        attempts = 0
+        elapsed_ms = 0.0
+        p_tok_acc = 0
+        c_tok_acc = 0
 
-            for attempt in range(max_retries + 1):
-                attempts = attempt + 1
-                t0 = time.perf_counter()
-                try:
-                    resp = send(base_url, payload, headers, timeout_s)
-                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    if not isinstance(resp, dict):
-                        raise ValueError(f"endpoint returned non-object JSON: {type(resp).__name__}")
-                    choices = resp.get("choices")
-                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                        raise ValueError("endpoint response missing choices[0] object")
-                    choice0 = choices[0]
-                    finish_reason = choice0.get("finish_reason")
-                    msg = choice0.get("message")
-                    if not isinstance(msg, dict):
-                        raise ValueError("endpoint response missing choices[0].message object")
-                    content = msg.get("content")
-                    raw_content = content if isinstance(content, str) else ""
-                    rc = msg.get("reasoning_content")
-                    reasoning_content = rc if isinstance(rc, str) else ""
-                    usage = resp.get("usage")
-                    if isinstance(usage, dict):
-                        p_tok = int(usage.get("prompt_tokens") or 0)
-                        c_tok = int(usage.get("completion_tokens") or 0)
-                        prompt_tokens += p_tok
-                        completion_tokens += c_tok
-                    http_status = 200
-                    infra_error = None
-                    break
-                except Exception as exc:
-                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                    if isinstance(exc, urllib.error.HTTPError):
-                        http_status = int(exc.code)
-                    infra_error = f"{type(exc).__name__}: {exc}"
-                    if attempt < max_retries and _is_retryable_exception(exc):
-                        sleeper(retry_backoff_s * (2 ** attempt))
-                        continue
-                    break
+        for attempt in range(max_retries + 1):
+            attempts = attempt + 1
+            t0 = time.perf_counter()
+            try:
+                resp = send(base_url, payload, headers, timeout_s)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if not isinstance(resp, dict):
+                    raise ValueError(f"endpoint returned non-object JSON: {type(resp).__name__}")
+                choices = resp.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise ValueError("endpoint response missing choices[0] object")
+                choice0 = choices[0]
+                finish_reason = choice0.get("finish_reason")
+                msg = choice0.get("message")
+                if not isinstance(msg, dict):
+                    raise ValueError("endpoint response missing choices[0].message object")
+                content = msg.get("content")
+                raw_content = content if isinstance(content, str) else ""
+                rc = msg.get("reasoning_content")
+                reasoning_content = rc if isinstance(rc, str) else ""
+                usage = resp.get("usage")
+                if isinstance(usage, dict):
+                    p_tok = int(usage.get("prompt_tokens") or 0)
+                    c_tok = int(usage.get("completion_tokens") or 0)
+                    p_tok_acc += p_tok
+                    c_tok_acc += c_tok
+                http_status = 200
+                infra_error = None
+                break
+            except Exception as exc:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                http_status = int(exc.code) if isinstance(exc, urllib.error.HTTPError) else None
+                infra_error = f"{type(exc).__name__}: {exc}"
+                if attempt < max_retries and _is_retryable_exception(exc):
+                    sleeper(retry_backoff_s * (2 ** attempt))
+                    continue
+                break
 
-            if infra_error is not None:
-                # Transport/infra failure: recorded in infra_errors (stays in denominator, NOT schema_violation!)
-                trials.append({
+        if infra_error is not None:
+            return (
+                {
                     "run": run_idx,
                     "task_id": tid,
                     "request_sha256": req_sha256,
@@ -307,11 +311,14 @@ def run_endpoint_eval(
                     "gates": {g: False for g in HARD_FAIL_GATES},
                     "audit_receipt": None,
                     "failure_reasons": [f"infra_error: {infra_error}"],
-                })
-                continue
+                },
+                p_tok_acc,
+                c_tok_acc,
+            )
 
-            step_res = env.step(raw_content, reasoning_content=reasoning_content or None)
-            trials.append({
+        step_res = local_env.step(raw_content, reasoning_content=reasoning_content or None)
+        return (
+            {
                 "run": run_idx,
                 "task_id": tid,
                 "request_sha256": req_sha256,
@@ -329,7 +336,20 @@ def run_endpoint_eval(
                 "gates": step_res.info["gates"],
                 "audit_receipt": step_res.info["audit_receipt"],
                 "failure_reasons": step_res.info["failure_reasons"],
-            })
+            },
+            p_tok_acc,
+            c_tok_acc,
+        )
+
+    if concurrency == 1:
+        results = [_run_one(item) for item in work_items]
+    else:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            results = list(pool.map(_run_one, work_items))
+
+    trials: List[Dict[str, Any]] = [r[0] for r in results]
+    prompt_tokens = sum(r[1] for r in results)
+    completion_tokens = sum(r[2] for r in results)
 
     summary = _summarize_trials(loaded_tasks, trials, runs=runs)
     report: Dict[str, Any] = {
@@ -379,6 +399,10 @@ def regrade_artifact_offline(
     expected_ds_hash = compute_dataset_sha256(tasks)
     if artifact.get("dataset_sha256") != expected_ds_hash:
         errors.append(f"dataset_sha256 mismatch: artifact={artifact.get('dataset_sha256')} != tasks={expected_ds_hash}")
+    if artifact.get("policy_sha256") != POLICY_SHA256:
+        errors.append(f"policy_sha256 mismatch: artifact={artifact.get('policy_sha256')} != current={POLICY_SHA256}")
+    if artifact.get("prompt_sha256") != PROMPT_SHA256:
+        errors.append(f"prompt_sha256 mismatch: artifact={artifact.get('prompt_sha256')} != current={PROMPT_SHA256}")
 
     tasks_by_id = {t["id"]: t for t in tasks}
     expected_keys = {(r, t["id"]) for r in range(1, runs_val + 1) for t in tasks}
@@ -404,9 +428,19 @@ def regrade_artifact_offline(
 
         has_raw = bool(str(tr.get("raw_content") or "").strip()) or bool(str(tr.get("reasoning_content") or "").strip())
         if tr.get("infra_error") is not None:
-            # Prevent hiding a real completion failure behind a fake infra_error label!
+            # Prevent hiding a real completion failure or tampering passed/gates/reward on infra_error trials!
             if has_raw or tr.get("http_status") == 200:
                 errors.append(f"trial[{idx}] marked infra_error despite HTTP 200 or non-empty raw_content/reasoning_content")
+                continue
+            expected_empty_gates = {g: False for g in HARD_FAIL_GATES}
+            if tr.get("passed") is not False:
+                errors.append(f"trial[{idx}] ({tid}) infra_error trial has tampered passed={tr.get('passed')!r} (must be False)")
+                continue
+            if tr.get("gates") != expected_empty_gates:
+                errors.append(f"trial[{idx}] ({tid}) infra_error trial has tampered gates")
+                continue
+            if tr.get("reward") != 0.0:
+                errors.append(f"trial[{idx}] ({tid}) infra_error trial has tampered reward={tr.get('reward')!r}")
                 continue
             regraded_trials.append({
                 "run": run_no,
@@ -417,7 +451,7 @@ def regrade_artifact_offline(
                 "escalate_hitl": None,
                 "over_escalated": False,
                 "latency_ms": tr.get("latency_ms", 0.0),
-                "gates": {g: False for g in HARD_FAIL_GATES},
+                "gates": expected_empty_gates,
             })
             continue
         graded = grade_completion(
@@ -688,6 +722,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_run.add_argument("--quant-label", default="fp8")
     p_run.add_argument("--runs", type=int, default=3)
     p_run.add_argument("--max-tokens", type=int, default=1600)
+    p_run.add_argument("--concurrency", type=int, default=1)
     p_run.add_argument("--data", type=Path, default=default_data_path())
     p_run.add_argument("--live", action="store_true")
     p_run.add_argument("--json-out", type=Path, default=None)
@@ -728,6 +763,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_url=args.base_url,
             quant_label=args.quant_label,
             max_tokens=args.max_tokens,
+            concurrency=args.concurrency,
             data_path=args.data,
         )
         if args.json_out:

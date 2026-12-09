@@ -231,14 +231,33 @@ def parse_and_validate_x12_835(raw_edi: str) -> Dict[str, Any]:
     procedure_codes: List[str] = []
     sensitive_tokens: Set[str] = set()
 
+    # Track per-CLP claims so multi-claim 835 remittances balance each CLP independently.
+    claims: List[Dict[str, Any]] = []
+    current_claim: Optional[Dict[str, Any]] = None
     in_service_line = False
-    claim_cas_total = 0.0
-    service_lines: List[Dict[str, Any]] = []
     current_svc: Optional[Dict[str, Any]] = None
 
     for seg in segments:
         tag = seg[0]
-        if tag == "NM1" and len(seg) >= 4:
+        if tag == "CLP":
+            in_service_line = False
+            current_svc = None
+            c_billed_dec = _parse_finite_decimal(seg[3]) if len(seg) > 3 else None
+            c_paid_dec = _parse_finite_decimal(seg[4]) if len(seg) > 4 else None
+            if c_billed_dec is None or c_paid_dec is None:
+                syntax_errors.append("Non-numeric or non-finite CLP03 billed or CLP04 paid amount")
+                c_billed, c_paid = 0.0, 0.0
+            else:
+                c_billed, c_paid = float(c_billed_dec), float(c_paid_dec)
+            current_claim = {
+                "claim_id": seg[1].strip() if len(seg) > 1 else "",
+                "billed": c_billed,
+                "paid": c_paid,
+                "claim_cas_total": 0.0,
+                "service_lines": [],
+            }
+            claims.append(current_claim)
+        elif tag == "NM1" and len(seg) >= 4:
             entity = seg[1].strip()
             # QC = Patient, IL = Insured/Subscriber
             if entity in {"QC", "IL"}:
@@ -272,7 +291,8 @@ def parse_and_validate_x12_835(raw_edi: str) -> Dict[str, Any]:
             else:
                 svc_billed, svc_paid = float(svc_billed_dec), float(svc_paid_dec)
             current_svc = {"billed": svc_billed, "paid": svc_paid, "cas_total": 0.0}
-            service_lines.append(current_svc)
+            if current_claim is not None:
+                current_claim["service_lines"].append(current_svc)
         elif tag == "CAS":
             entries, cas_errs = _parse_cas_segment(seg)
             syntax_errors.extend(cas_errs)
@@ -281,50 +301,46 @@ def parse_and_validate_x12_835(raw_edi: str) -> Dict[str, Any]:
                     carc_codes.append(code)
                 if in_service_line and current_svc is not None:
                     current_svc["cas_total"] += amt
-                else:
-                    claim_cas_total += amt
+                elif current_claim is not None:
+                    current_claim["claim_cas_total"] += amt
         elif tag == "LQ" and len(seg) >= 3 and seg[1].strip().upper() == "HE":
             rarc = seg[2].strip().upper()
             if rarc and rarc not in rarc_codes:
                 rarc_codes.append(rarc)
 
     # BPR02 payment reconciliation check across all CLP segments
-    if bpr_total is not None:
-        clp_paid_sum = 0.0
-        for s in segments:
-            if s and s[0] == "CLP" and len(s) >= 5:
-                d = _parse_finite_decimal(s[4])
-                if d is not None:
-                    clp_paid_sum += float(d)
+    if bpr_total is not None and claims:
+        clp_paid_sum = sum(c["paid"] for c in claims)
         if abs(bpr_total - clp_paid_sum) > 0.01:
             balance_errors.append(f"BPR02 ({bpr_total:.2f}) != sum(CLP04) ({clp_paid_sum:.2f})")
 
-    # Financial reconciliation checks (CLP & SVC)
-    total_svc_cas = sum(line["cas_total"] for line in service_lines)
-    expected_claim_billed = paid_amount + claim_cas_total + total_svc_cas
-    if abs(billed_amount - expected_claim_billed) > 0.01:
-        balance_errors.append(
-            f"Claim financial imbalance: CLP03 billed={billed_amount:.2f} != "
-            f"CLP04 paid({paid_amount:.2f}) + CAS({claim_cas_total + total_svc_cas:.2f})"
-        )
-
-    if service_lines:
-        sum_svc_billed = sum(line["billed"] for line in service_lines)
-        sum_svc_paid = sum(line["paid"] for line in service_lines)
-        if abs(sum_svc_billed - billed_amount) > 0.01:
+    # Per-claim financial reconciliation checks (CLP & SVC)
+    for clm in claims:
+        s_lines = clm["service_lines"]
+        total_svc_cas = sum(line["cas_total"] for line in s_lines)
+        expected_claim_billed = clm["paid"] + clm["claim_cas_total"] + total_svc_cas
+        if abs(clm["billed"] - expected_claim_billed) > 0.01:
             balance_errors.append(
-                f"Service-line billed sum ({sum_svc_billed:.2f}) != CLP03 billed ({billed_amount:.2f})"
+                f"Claim {clm['claim_id']} financial imbalance: CLP03 billed={clm['billed']:.2f} != "
+                f"CLP04 paid({clm['paid']:.2f}) + CAS({clm['claim_cas_total'] + total_svc_cas:.2f})"
             )
-        if abs(sum_svc_paid - paid_amount) > 0.01:
-            balance_errors.append(
-                f"Service-line paid sum ({sum_svc_paid:.2f}) != CLP04 paid ({paid_amount:.2f})"
-            )
-        for idx, line in enumerate(service_lines, start=1):
-            if abs(line["billed"] - (line["paid"] + line["cas_total"])) > 0.01:
+        if s_lines:
+            sum_svc_billed = sum(line["billed"] for line in s_lines)
+            sum_svc_paid = sum(line["paid"] for line in s_lines)
+            if abs(sum_svc_billed - clm["billed"]) > 0.01:
                 balance_errors.append(
-                    f"SVC line {idx} imbalance: billed={line['billed']:.2f} != "
-                    f"paid({line['paid']:.2f}) + CAS({line['cas_total']:.2f})"
+                    f"Claim {clm['claim_id']} service-line billed sum ({sum_svc_billed:.2f}) != CLP03 billed ({clm['billed']:.2f})"
                 )
+            if abs(sum_svc_paid - clm["paid"]) > 0.01:
+                balance_errors.append(
+                    f"Claim {clm['claim_id']} service-line paid sum ({sum_svc_paid:.2f}) != CLP04 paid ({clm['paid']:.2f})"
+                )
+            for idx, line in enumerate(s_lines, start=1):
+                if abs(line["billed"] - (line["paid"] + line["cas_total"])) > 0.01:
+                    balance_errors.append(
+                        f"Claim {clm['claim_id']} SVC line {idx} imbalance: billed={line['billed']:.2f} != "
+                        f"paid({line['paid']:.2f}) + CAS({line['cas_total']:.2f})"
+                    )
 
     return {
         "valid": not syntax_errors and not balance_errors,
@@ -504,31 +520,40 @@ def validate_fhir_r4_pas_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
         if sub_id:
             sensitive_tokens.add(sub_id)
 
-    # Validate Claim structure (including rejecting invented Claim.insurance[].subscriberId)
+    # Validate Claim structure (strictly rejecting non-dict fields and invented Claim.insurance[].subscriberId)
     claim_dos_start: Optional[date] = None
     claim_dos_end: Optional[date] = None
     claim_total_val: Optional[float] = None
     if isinstance(claim, dict):
-        bp = claim.get("billablePeriod") or {}
-        if isinstance(bp, dict):
-            if bp.get("start"):
-                claim_dos_start = _parse_iso_date(str(bp["start"]))
-                if claim_dos_start is None:
-                    schema_errors.append(f"Invalid Claim.billablePeriod.start: {bp['start']!r}")
-            if bp.get("end"):
-                claim_dos_end = _parse_iso_date(str(bp["end"]))
-                if claim_dos_end is None:
-                    schema_errors.append(f"Invalid Claim.billablePeriod.end: {bp['end']!r}")
+        if "billablePeriod" in claim:
+            bp = claim.get("billablePeriod")
+            if not isinstance(bp, dict):
+                schema_errors.append(f"Claim.billablePeriod must be a Period object, got {type(bp).__name__}")
+            else:
+                if bp.get("start"):
+                    claim_dos_start = _parse_iso_date(str(bp["start"]))
+                    if claim_dos_start is None:
+                        schema_errors.append(f"Invalid Claim.billablePeriod.start: {bp['start']!r}")
+                if bp.get("end"):
+                    claim_dos_end = _parse_iso_date(str(bp["end"]))
+                    if claim_dos_end is None:
+                        schema_errors.append(f"Invalid Claim.billablePeriod.end: {bp['end']!r}")
         if claim_dos_start and claim_dos_end and claim_dos_end < claim_dos_start:
             schema_errors.append("Claim.billablePeriod.end precedes start")
 
-        total_obj = claim.get("total")
-        if isinstance(total_obj, dict) and "value" in total_obj:
-            parsed_total = _parse_finite_json_number(total_obj.get("value"))
-            if parsed_total is None:
-                schema_errors.append(f"Non-finite or invalid Claim.total.value: {total_obj.get('value')!r}")
-            else:
-                claim_total_val = parsed_total
+        if "total" in claim:
+            total_obj = claim.get("total")
+            if not isinstance(total_obj, dict):
+                schema_errors.append(f"Claim.total must be a Money object, got {type(total_obj).__name__}")
+            elif "value" in total_obj:
+                parsed_total = _parse_finite_json_number(total_obj.get("value"))
+                if parsed_total is None:
+                    schema_errors.append(f"Non-finite or invalid Claim.total.value: {total_obj.get('value')!r}")
+                else:
+                    claim_total_val = parsed_total
+
+        if "patient" in claim and not isinstance(claim.get("patient"), dict):
+            schema_errors.append(f"Claim.patient must be a Reference object, got {type(claim.get('patient')).__name__}")
 
         ins_list = claim.get("insurance")
         if not isinstance(ins_list, list) or not ins_list:
@@ -577,13 +602,20 @@ def validate_fhir_r4_pas_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(claim, dict) and isinstance(coverage, dict):
         claim_pat_obj = claim.get("patient")
         cov_ben_obj = coverage.get("beneficiary")
+        if "beneficiary" in coverage and not isinstance(cov_ben_obj, dict):
+            schema_errors.append(f"Coverage.beneficiary must be a Reference object, got {type(cov_ben_obj).__name__}")
         claim_pat_ref = str(claim_pat_obj.get("reference") or "").strip() if isinstance(claim_pat_obj, dict) else ""
         cov_ben_ref = str(cov_ben_obj.get("reference") or "").strip() if isinstance(cov_ben_obj, dict) else ""
         if claim_pat_ref and cov_ben_ref and claim_pat_ref != cov_ben_ref:
             mismatch_errors.append(f"Claim.patient ({claim_pat_ref}) != Coverage.beneficiary ({cov_ben_ref})")
 
         cov_status = str(coverage.get("status") or "").strip().lower()
-        cov_period = coverage.get("period") if isinstance(coverage.get("period"), dict) else {}
+        raw_cov_period = coverage.get("period")
+        if raw_cov_period is not None and not isinstance(raw_cov_period, dict):
+            schema_errors.append(f"Coverage.period must be a Period object, got {type(raw_cov_period).__name__}")
+            cov_period = {}
+        else:
+            cov_period = raw_cov_period or {}
         cov_start = _parse_iso_date(str(cov_period.get("start") or "")) if cov_period.get("start") else None
         cov_end = _parse_iso_date(str(cov_period.get("end") or "")) if cov_period.get("end") else None
         if cov_period.get("start") and cov_start is None:
@@ -602,9 +634,15 @@ def validate_fhir_r4_pas_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
     # Validate ClaimResponse (if present) — strictly enforce FHIR R4 CodeableConcept on total[].category
     if isinstance(claim_response, dict):
-        cr_pat_ref = str((claim_response.get("patient") or {}).get("reference") or "").strip()
+        cr_pat_obj = claim_response.get("patient")
+        if cr_pat_obj is not None and not isinstance(cr_pat_obj, dict):
+            schema_errors.append(f"ClaimResponse.patient must be a Reference object, got {type(cr_pat_obj).__name__}")
+            cr_pat_ref = ""
+        else:
+            cr_pat_ref = str((cr_pat_obj or {}).get("reference") or "").strip()
         if isinstance(claim, dict):
-            claim_pat_ref = str((claim.get("patient") or {}).get("reference") or "").strip()
+            claim_pat_obj = claim.get("patient")
+            claim_pat_ref = str(claim_pat_obj.get("reference") or "").strip() if isinstance(claim_pat_obj, dict) else ""
             if cr_pat_ref and claim_pat_ref and cr_pat_ref != claim_pat_ref:
                 mismatch_errors.append(f"ClaimResponse.patient ({cr_pat_ref}) != Claim.patient ({claim_pat_ref})")
 
@@ -636,12 +674,19 @@ def validate_fhir_r4_pas_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
         # Structured adjudication reason codes ONLY (never processNote prose!)
         for item in claim_response.get("item") or []:
-            for adj in (item or {}).get("adjudication") or []:
-                reason = (adj or {}).get("reason") or {}
+            if not isinstance(item, dict):
+                continue
+            for adj in item.get("adjudication") or []:
+                if not isinstance(adj, dict):
+                    continue
+                reason = adj.get("reason")
+                if not isinstance(reason, dict):
+                    continue
                 for coding in reason.get("coding") or []:
-                    code = str((coding or {}).get("code") or "").strip().upper()
-                    if code:
-                        trusted_codes.add(code)
+                    if isinstance(coding, dict):
+                        code = str(coding.get("code") or "").strip().upper()
+                        if code:
+                            trusted_codes.add(code)
 
     return {
         "valid_schema": not schema_errors,

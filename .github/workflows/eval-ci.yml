@@ -29,8 +29,15 @@ jobs:
       - name: Run deterministic reference self-test on independent hand-written seed (n=16)
         run: python3 eval_runner.py --data data/handwritten_seed_v2.jsonl --runs 3
 
-      - name: Run deterministic reference self-test on bilateral twin suite (n=240)
+      - name: Run deterministic reference self-test on bilateral twin suite (n=270)
         run: python3 eval_runner.py --data data/bilateral_suite_v2.jsonl --runs 3
+
+      - name: Verify byte-for-byte offline regrade on published v2 live benchmark artifacts
+        run: |
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-seed-deepseek-v41-flash-2026-12-09.json --data data/handwritten_seed_v2.jsonl
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-seed-deepseek-v41-flash-fast-2026-12-09.json --data data/handwritten_seed_v2.jsonl
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-bilateral270-deepseek-v41-flash-2026-12-09.json --data data/bilateral_suite_v2.jsonl
+          python3 baseten_eval.py regrade --offline --artifact benchmarks/v2-bilateral270-deepseek-v41-flash-fast-2026-12-09.json --data data/bilateral_suite_v2.jsonl
 
       - name: Verify statistical power-plan CLI
         run: python3 baseten_eval.py power-plan --target-eps 0.015 --confidence 0.95 --runs 3

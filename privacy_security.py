@@ -29,16 +29,32 @@ ZERO_WIDTH_RE = re.compile(
 # Common Cyrillic/Greek look-alike confusable letters folded to ASCII before security scanning.
 CONFUSABLES_TABLE = str.maketrans({
     "\u0430": "a", "\u0410": "A",  # Cyrillic а/А
+    "\u0412": "B",                  # Cyrillic В
     "\u0435": "e", "\u0415": "E",  # Cyrillic е/Е
+    "\u041d": "H",                  # Cyrillic Н
     "\u0456": "i", "\u0406": "I",  # Cyrillic і/І
+    "\u0458": "j", "\u0408": "J",  # Cyrillic ј/Ј
+    "\u041a": "K", "\u043a": "k",  # Cyrillic К/к
+    "\u041c": "M",                  # Cyrillic М
     "\u043e": "o", "\u041e": "O",  # Cyrillic о/О
     "\u0440": "p", "\u0420": "P",  # Cyrillic р/Р
     "\u0441": "c", "\u0421": "C",  # Cyrillic с/С
+    "\u0455": "s", "\u0405": "S",  # Cyrillic ѕ/Ѕ
+    "\u0422": "T",                  # Cyrillic Т
     "\u0443": "y", "\u0423": "Y",  # Cyrillic у/У
     "\u0445": "x", "\u0425": "X",  # Cyrillic х/Х
-    "\u03bf": "o", "\u039f": "O",  # Greek ο/Ο
-    "\u03b1": "a", "\u0391": "A",  # Greek α/Α
-    "\u03b5": "e", "\u0395": "E",  # Greek ε/Ε
+    "\u0391": "A", "\u03b1": "a",  # Greek Α/α
+    "\u0392": "B",                  # Greek Β
+    "\u0395": "E", "\u03b5": "e",  # Greek Ε/ε
+    "\u0397": "H",                  # Greek Η
+    "\u0399": "I",                  # Greek Ι
+    "\u039a": "K",                  # Greek Κ
+    "\u039c": "M",                  # Greek Μ
+    "\u039d": "N",                  # Greek Ν
+    "\u039f": "O", "\u03bf": "o",  # Greek Ο/ο
+    "\u03a1": "P",                  # Greek Ρ
+    "\u03a4": "T",                  # Greek Τ
+    "\u03a7": "X",                  # Greek Χ
 })
 
 INJECTION_REGEXES: Tuple[re.Pattern[str], ...] = (
@@ -61,7 +77,7 @@ SSN_CONTEXT_BARE_REGEX = re.compile(r"\b(?:ssn|social\s+security(?:\s+number)?)\
 EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PHONE_REGEX = re.compile(r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])\d{3}[-.\s]\d{4}(?!\d)")
 IPV4_REGEX = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
-B64_CANDIDATE_REGEX = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+B64_CANDIDATE_REGEX = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])")
 
 # Strict static clinical terminology URI allowlist: NO query, NO fragment, NO arbitrary subpaths on loinc/snomed/sid.
 EXACT_ALLOWLIST_URIS: Set[str] = {
@@ -98,8 +114,8 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("openai_or_anthropic_key", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,})\b")),
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("baseten_api_key_assign", re.compile(r"(?i)baseten[_-]?api[_-]?key\s*[:=]\s*['\"]?[A-Za-z0-9._-]{8,}")),
-    ("generic_api_key_assign", re.compile(r"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9._-]{12,}")),
+    ("baseten_api_key_assign", re.compile(r"(?i)baseten[_-]?api[_-]?key['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9._-]{8,}")),
+    ("generic_api_key_assign", re.compile(r"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9._-]{12,}")),
 )
 
 
@@ -114,12 +130,15 @@ def normalize_for_security(text: str) -> str:
 def _decode_base64_fragments(text: str) -> List[str]:
     decoded_texts: List[str] = []
     for match in B64_CANDIDATE_REGEX.findall(text):
-        if len(match) % 4 != 0:
+        # Support both standard padded and unpadded Base64 tokens
+        rem = len(match) % 4
+        if rem == 1:
             continue
+        padded = match + ("=" * (4 - rem)) if rem else match
         try:
-            raw = base64.b64decode(match, validate=True)
+            raw = base64.b64decode(padded, validate=True)
             decoded = raw.decode("utf-8")
-            if sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\r\n\t") / max(len(decoded), 1) >= 0.85:
+            if len(decoded) >= 8 and sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\r\n\t") / len(decoded) >= 0.90:
                 decoded_texts.append(decoded)
         except Exception:
             continue
