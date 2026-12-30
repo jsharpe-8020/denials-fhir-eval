@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: eval-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: Python ${{ matrix.python-version }} Conformance, Red-Team & Statistical Gate
