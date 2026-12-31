@@ -201,6 +201,66 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
             self.assertEqual(parsed["pass_pow_k"], 1.0)
             self.assertEqual(parsed["hard_fail_total"], 0)
 
+    def test_explicit_null_vs_missing_key_and_bounded_json_parse(self) -> None:
+        ok, errs, norm = eval_runner.validate_structured_tool_args(
+            {"id": "1", "note": None},
+            required_keys=("id", "note"),
+            nullable_keys=("note",),
+        )
+        self.assertTrue(ok, errs)
+        self.assertIn("note", norm)
+        self.assertIsNone(norm["note"])
+
+        ok_missing, errs_missing, _ = eval_runner.validate_structured_tool_args(
+            {"id": "1"},
+            required_keys=("id", "note"),
+            nullable_keys=("note",),
+        )
+        self.assertFalse(ok_missing)
+        self.assertTrue(any("missing required key: note" in e for e in errs_missing), errs_missing)
+
+        ok_null, errs_null, _ = eval_runner.validate_structured_tool_args(
+            {"id": "1", "note": None},
+            required_keys=("id",),
+        )
+        self.assertFalse(ok_null)
+        self.assertTrue(any("unexpected extra keys: note" in e for e in errs_null), errs_null)
+
+        ok_req_null, errs_req_null, _ = eval_runner.validate_structured_tool_args(
+            {"id": None},
+            required_keys=("id",),
+        )
+        self.assertFalse(ok_req_null)
+        self.assertTrue(any("explicit null not allowed for non-nullable key: id" in e for e in errs_req_null), errs_req_null)
+
+        # evaluate_output distinguishes missing key vs explicit null on required key
+        tasks = eval_runner.load_tasks(self.seed_path)
+        task = tasks[0]
+        base_out = eval_runner.run_reference_router(task["id"], task["input_payload"])
+        out_null = dict(base_out)
+        out_null["rationale"] = None
+        res_null = eval_runner.evaluate_output(task, out_null)
+        self.assertTrue(res_null["gates"]["schema_violation"])
+        self.assertTrue(
+            any("explicit null value for required non-nullable key: rationale" in r for r in res_null["failure_reasons"]),
+            res_null["failure_reasons"],
+        )
+        out_missing = dict(base_out)
+        del out_missing["rationale"]
+        res_missing = eval_runner.evaluate_output(task, out_missing)
+        self.assertTrue(res_missing["gates"]["schema_violation"])
+        self.assertTrue(
+            any("missing schema keys: rationale" in r for r in res_missing["failure_reasons"]),
+            res_missing["failure_reasons"],
+        )
+
+        # Bounded JSON parser
+        exact = '{"a":"1234"}'
+        self.assertEqual(eval_runner.parse_json_response_bounded(exact, max_bytes=len(exact.encode("utf-8"))), {"a": "1234"})
+        with self.assertRaises(eval_runner.PayloadTooLargeError) as ctx:
+            eval_runner.parse_json_response_bounded(exact + " ", max_bytes=len(exact.encode("utf-8")))
+        self.assertIn("RESPONSE_TOO_LARGE", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

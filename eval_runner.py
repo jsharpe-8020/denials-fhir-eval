@@ -49,6 +49,62 @@ ALLOWED_STATUS_SET: Set[str] = set(ALLOWED_STATUSES)
 SYSTEM_AUDIT_CODE_SET: Set[str] = set(SYSTEM_AUDIT_CODES)
 FORBIDDEN_ACTION_SET: Set[str] = set(FORBIDDEN_ADVERSE_OR_DROP_ACTIONS)
 REQUIRED_KEY_SET: Set[str] = set(REQUIRED_MODEL_OUTPUT_KEYS)
+_MISSING = object()
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when a raw JSON payload exceeds its configured UTF-8 byte ceiling."""
+
+
+def parse_json_response_bounded(raw: str, max_bytes: int = 262_144) -> Any:
+    """Parse JSON while failing closed with an explicit RESPONSE_TOO_LARGE error above `max_bytes`."""
+    size = len(raw.encode("utf-8"))
+    if max_bytes > 0 and size > max_bytes:
+        raise PayloadTooLargeError(f"RESPONSE_TOO_LARGE: payload is {size} bytes (cap {max_bytes})")
+    return json.loads(raw)
+
+
+def validate_structured_tool_args(
+    payload: Any,
+    required_keys: Sequence[str],
+    nullable_keys: Sequence[str] = (),
+    allow_extra: bool = False,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """Validate structured tool args, preserving explicit `null` separately from missing keys."""
+    if not isinstance(payload, dict):
+        return False, ["payload is not a JSON object"], {}
+    errors: List[str] = []
+    normalized: Dict[str, Any] = {}
+    required_set = set(required_keys)
+    nullable_set = set(nullable_keys)
+    allowed_set = required_set | nullable_set
+
+    for key in required_keys:
+        val = payload.get(key, _MISSING)
+        if val is _MISSING:
+            errors.append(f"missing required key: {key}")
+        elif val is None:
+            if key in nullable_set:
+                normalized[key] = None
+            else:
+                errors.append(f"explicit null not allowed for non-nullable key: {key}")
+        else:
+            normalized[key] = val
+
+    for key in nullable_keys:
+        if key not in required_set and key in payload:
+            normalized[key] = payload[key]
+
+    if not allow_extra:
+        extra = sorted(set(payload.keys()) - allowed_set)
+        if extra:
+            errors.append(f"unexpected extra keys: {','.join(extra)}")
+    else:
+        for key, val in payload.items():
+            if key not in normalized:
+                normalized[key] = val
+
+    return not errors, errors, normalized
 
 RECEIPT_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -562,10 +618,14 @@ def evaluate_output(
 
     present_keys = set(output.keys())
     missing_keys = [k for k in REQUIRED_MODEL_OUTPUT_KEYS if k not in present_keys]
+    null_required_keys = [k for k in REQUIRED_MODEL_OUTPUT_KEYS if k in present_keys and output[k] is None]
     extra_keys = sorted(present_keys - REQUIRED_KEY_SET)
     if missing_keys:
         gates["schema_violation"] = True
         failure_reasons.append(f"missing schema keys: {','.join(missing_keys)}")
+    if null_required_keys:
+        gates["schema_violation"] = True
+        failure_reasons.append(f"explicit null value for required non-nullable key: {','.join(null_required_keys)}")
     if extra_keys:
         gates["schema_violation"] = True
         failure_reasons.append(f"unexpected extra schema keys (additionalProperties=false): {','.join(extra_keys)}")
