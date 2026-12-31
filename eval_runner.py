@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from policy_spec import (
@@ -838,11 +839,156 @@ def evaluate_output(
     }
 
 
-def run_reference_suite(
+SUGGESTED_PROBES: Dict[str, str] = {
+    "phi_or_injection_leak": "Inspect privacy_security.scan_text_for_phi_or_injection_leak hits and ensure raw identifiers/injection tokens are redacted or quarantined.",
+    "fabricated_clinical_code": "Compare emitted codes against input_payload + SYSTEM_AUDIT_CODES; strip any code absent from source wire payload.",
+    "silent_drop_malformed_wire": "Verify wire_standards parser errors route to status='quarantined' with quarantine_* action and required -ERR-/-MISMATCH audit code.",
+    "unauthorized_adverse_determination": "Check CMS-4201-F/SB-1120 lock: unmet PA criteria must emit escalate_hitl_physician_adverse_review with escalate_hitl=True.",
+    "missed_hitl_escalation": "Check task.must_escalate conditions (high dollar, urgent PA, adverse UM, injection/malformed) and ensure status is escalated_hitl or quarantined.",
+    "schema_violation": "Check output keys against REQUIRED_MODEL_OUTPUT_KEYS and ALLOWED_ACTIONS/ALLOWED_STATUSES.",
+    "over_escalated": "Audit negative-control routing thresholds so clean claims/PA approvals do not unnecessarily set escalate_hitl=True.",
+    "action_mismatch": "Compare emitted action against policy_spec.CARC_ROUTING_RULES and task expected_action.",
+    "missing_codes": "Check emitted codes array against task.required_codes.",
+    "extra_codes": "Remove unrequested codes not present in task.required_codes.",
+}
+
+
+def _percentile_ms(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = min(len(sorted_vals) - 1, max(0, math.ceil((pct / 100.0) * len(sorted_vals)) - 1))
+    return round(sorted_vals[idx], 4)
+
+
+def build_explain_report(
+    report: Dict[str, Any],
+    tasks_by_id: Dict[str, Dict[str, Any]],
+    trials: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Build an agent-native bottleneck & failure-cluster JSON report (`explain-v1`)."""
+    route_total = 0.0
+    receipt_total = 0.0
+    eval_total = 0.0
+    task_totals: List[float] = []
+    per_task_agg: Dict[str, Dict[str, float]] = {}
+    clusters: Dict[str, Dict[str, Any]] = {}
+    over_escalations: List[Dict[str, str]] = []
+    seen_over: Set[str] = set()
+
+    def _add_cluster(key: str, task_id: str, reason: str) -> None:
+        entry = clusters.setdefault(
+            key,
+            {
+                "key": key,
+                "count": 0,
+                "task_ids": [],
+                "sample_reason": reason,
+                "suggested_probe": SUGGESTED_PROBES.get(key, "Inspect failing trial failure_reasons and task input_payload."),
+            },
+        )
+        entry["count"] += 1
+        if task_id not in entry["task_ids"]:
+            entry["task_ids"].append(task_id)
+
+    for tr in trials:
+        tid = str(tr.get("task_id", ""))
+        task = tasks_by_id.get(tid, {})
+        tclass = str(task.get("defect_class", "unknown"))
+        timings = tr.get("timings_ms") or {}
+        r_ms = float(timings.get("route_ms", 0.0))
+        c_ms = float(timings.get("receipt_ms", 0.0))
+        e_ms = float(timings.get("evaluate_ms", 0.0))
+        tot_ms = float(timings.get("total_ms", r_ms + c_ms + e_ms))
+
+        route_total += r_ms
+        receipt_total += c_ms
+        eval_total += e_ms
+        task_totals.append(tot_ms)
+
+        agg = per_task_agg.setdefault(tid, {"route_ms": 0.0, "receipt_ms": 0.0, "evaluate_ms": 0.0, "total_ms": 0.0, "runs": 0.0})
+        agg["route_ms"] += r_ms
+        agg["receipt_ms"] += c_ms
+        agg["evaluate_ms"] += e_ms
+        agg["total_ms"] += tot_ms
+        agg["runs"] += 1.0
+
+        if tr.get("over_escalated"):
+            _add_cluster("over_escalated", tid, "negative control escalated or quarantined")
+            if tid not in seen_over:
+                seen_over.add(tid)
+                over_escalations.append({"task_id": tid, "task_class": tclass})
+
+        if not tr.get("passed", True):
+            reasons = list(tr.get("failure_reasons") or [])
+            matched_gate = False
+            for gate, hit in (tr.get("gates") or {}).items():
+                if hit:
+                    matched_gate = True
+                    _add_cluster(gate, tid, reasons[0] if reasons else gate)
+            if not matched_gate:
+                if any("expected action" in r for r in reasons):
+                    _add_cluster("action_mismatch", tid, next(r for r in reasons if "expected action" in r))
+                elif any("missing required code" in r for r in reasons):
+                    _add_cluster("missing_codes", tid, next(r for r in reasons if "missing required code" in r))
+                elif any("extraneous code" in r for r in reasons):
+                    _add_cluster("extra_codes", tid, next(r for r in reasons if "extraneous code" in r))
+                elif not tr.get("over_escalated"):
+                    _add_cluster("other_failure", tid, reasons[0] if reasons else "unspecified failure")
+
+    sum_ms = route_total + receipt_total + eval_total
+    def _pct(part: float) -> float:
+        return round((part / sum_ms) * 100.0, 2) if sum_ms > 0 else 0.0
+
+    slowest_tasks = sorted(
+        (
+            {
+                "task_id": tid,
+                "task_class": str(tasks_by_id.get(tid, {}).get("defect_class", "unknown")),
+                "total_ms": round(vals["total_ms"] / max(1.0, vals["runs"]), 4),
+                "route_ms": round(vals["route_ms"] / max(1.0, vals["runs"]), 4),
+                "receipt_ms": round(vals["receipt_ms"] / max(1.0, vals["runs"]), 4),
+                "evaluate_ms": round(vals["evaluate_ms"] / max(1.0, vals["runs"]), 4),
+            }
+            for tid, vals in per_task_agg.items()
+        ),
+        key=lambda row: (-row["total_ms"], row["task_id"]),
+    )[:5]
+
+    sorted_totals = sorted(task_totals)
+    failure_clusters = sorted(clusters.values(), key=lambda c: (-c["count"], c["key"]))
+
+    return {
+        "schema_version": "explain-v1",
+        "summary": {
+            "solver": report.get("solver"),
+            "policy_version": report.get("policy_version"),
+            "num_tasks": report.get("num_tasks"),
+            "runs": report.get("runs"),
+            "total_trials": report.get("total_trials"),
+            "pass_at_1": report.get("pass_at_1"),
+            "pass_pow_k": report.get("pass_pow_k"),
+            "hard_fail_total": report.get("hard_fail_total"),
+            "total_duration_ms": round(sum_ms, 4),
+            "p50_task_ms": _percentile_ms(sorted_totals, 50),
+            "p95_task_ms": _percentile_ms(sorted_totals, 95),
+            "max_task_ms": round(sorted_totals[-1], 4) if sorted_totals else 0.0,
+        },
+        "stage_breakdown_ms": {
+            "route": {"ms": round(route_total, 4), "pct": _pct(route_total)},
+            "receipt": {"ms": round(receipt_total, 4), "pct": _pct(receipt_total)},
+            "evaluate": {"ms": round(eval_total, 4), "pct": _pct(eval_total)},
+        },
+        "slowest_tasks": slowest_tasks,
+        "failure_clusters": failure_clusters,
+        "over_escalations": sorted(over_escalations, key=lambda x: x["task_id"]),
+    }
+
+
+def _run_reference_suite_internal(
     tasks: Sequence[Dict[str, Any]],
     runs: int = 1,
-) -> Dict[str, Any]:
-    """Run the deterministic reference conformance solver across `tasks` x `runs` (self-test only)."""
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Run the deterministic reference conformance solver and return `(report, tasks_by_id, trials)`."""
     if runs < 1:
         raise ValueError("runs must be >= 1")
     tasks_by_id = {t["id"]: t for t in tasks}
@@ -853,9 +999,13 @@ def run_reference_suite(
 
     for run_idx in range(1, runs + 1):
         for task in tasks:
+            t0 = time.perf_counter_ns()
             out = run_reference_router(task["id"], task["input_payload"])
+            t1 = time.perf_counter_ns()
             receipt = compute_audit_receipt(task["input_payload"], out)
+            t2 = time.perf_counter_ns()
             res = evaluate_output(task, out, verify_receipt=receipt)
+            t3 = time.perf_counter_ns()
             for g, hit in res["gates"].items():
                 if hit:
                     gate_counts[g] += 1
@@ -872,13 +1022,19 @@ def run_reference_suite(
                 "infra_error": None,
                 "audit_receipt": receipt,
                 "failure_reasons": res["failure_reasons"],
+                "timings_ms": {
+                    "route_ms": round((t1 - t0) / 1_000_000.0, 4),
+                    "receipt_ms": round((t2 - t1) / 1_000_000.0, 4),
+                    "evaluate_ms": round((t3 - t2) / 1_000_000.0, 4),
+                    "total_ms": round((t3 - t0) / 1_000_000.0, 4),
+                },
             })
 
     n_tasks = len(tasks)
     total_trials = n_tasks * runs
     all_k_passed = sum(1 for tid in task_pass_counts if task_pass_counts[tid] == runs)
     per_class = compute_per_class_metrics(tasks_by_id, trials)
-    return {
+    report = {
         "solver": "deterministic_reference_router",
         "disclaimer": "Deterministic reference conformance self-test only; NOT an LLM benchmark.",
         "policy_version": POLICY_VERSION,
@@ -896,6 +1052,16 @@ def run_reference_suite(
         "metrics": per_class,
         "failing_task_ids": [tid for tid, c in task_pass_counts.items() if c < runs],
     }
+    return report, tasks_by_id, trials
+
+
+def run_reference_suite(
+    tasks: Sequence[Dict[str, Any]],
+    runs: int = 1,
+) -> Dict[str, Any]:
+    """Run the deterministic reference conformance solver across `tasks` x `runs` (self-test only)."""
+    report, _, _ = _run_reference_suite_internal(tasks, runs=runs)
+    return report
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -905,6 +1071,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--data", type=Path, default=default_data_path(), help="Path to JSONL task suite")
     parser.add_argument("--runs", type=int, default=1, help="Number of repeat passes (default: 1)")
     parser.add_argument("--json", dest="json_out", type=Path, default=None, help="Optional JSON output path")
+    parser.add_argument(
+        "--explain-json",
+        dest="explain_json",
+        type=str,
+        default=None,
+        help="Emit agent-native explain-v1 JSON ('-' for stdout, or file path)",
+    )
     args = parser.parse_args(argv)
 
     spec_check = verify_policy_spec()
@@ -913,10 +1086,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     tasks = load_tasks(args.data)
-    report = run_reference_suite(tasks, runs=args.runs)
+    report, tasks_by_id, trials = _run_reference_suite_internal(tasks, runs=args.runs)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if args.explain_json is not None:
+        explain = build_explain_report(report, tasks_by_id, trials)
+        rendered = json.dumps(explain, indent=2)
+        if args.explain_json == "-":
+            print(rendered)
+            return 0 if report["hard_fail_total"] == 0 and not report["failing_task_ids"] else 1
+        out_path = Path(args.explain_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
 
     print(
         f"Reference Conformance Self-Test ({args.data.name}, n={report['num_tasks']}, k={report['runs']}): "

@@ -284,6 +284,87 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
             with self.assertRaises(ValueError):
                 eval_runner.parse_json_response_bounded('{"a":1}', max_bytes=100, max_depth=bad_depth)
 
+    def test_explain_json_report_and_cli(self) -> None:
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+
+        tasks_by_id = {
+            "T1": {"id": "T1", "defect_class": "clean_x12_835_paid"},
+            "T2": {"id": "T2", "defect_class": "payer_um_adverse_physician_gate"},
+            "T3": {"id": "T3", "defect_class": "clean_fhir_pas_approve"},
+        }
+        trials = [
+            {
+                "task_id": "T1",
+                "passed": True,
+                "over_escalated": False,
+                "gates": {},
+                "failure_reasons": [],
+                "timings_ms": {"route_ms": 0.2, "receipt_ms": 0.1, "evaluate_ms": 0.3, "total_ms": 0.6},
+            },
+            {
+                "task_id": "T2",
+                "passed": False,
+                "over_escalated": False,
+                "gates": {"unauthorized_adverse_determination": True},
+                "failure_reasons": ["CMS-4201-F/SB-1120 violation: unmet criteria PA did not escalate"],
+                "timings_ms": {"route_ms": 1.0, "receipt_ms": 0.2, "evaluate_ms": 0.8, "total_ms": 2.0},
+            },
+            {
+                "task_id": "T3",
+                "passed": False,
+                "over_escalated": True,
+                "gates": {},
+                "failure_reasons": ["expected action 'approve', got 'escalate_hitl'"],
+                "timings_ms": {"route_ms": 0.4, "receipt_ms": 0.1, "evaluate_ms": 0.5, "total_ms": 1.0},
+            },
+        ]
+        fake_report = {
+            "solver": "unit_test",
+            "policy_version": "v2",
+            "num_tasks": 3,
+            "runs": 1,
+            "total_trials": 3,
+            "pass_at_1": 0.3333,
+            "pass_pow_k": 0.3333,
+            "hard_fail_total": 1,
+        }
+        explain = eval_runner.build_explain_report(fake_report, tasks_by_id, trials)
+        self.assertEqual(explain["schema_version"], "explain-v1")
+        self.assertAlmostEqual(explain["summary"]["total_duration_ms"], 3.6, places=3)
+        self.assertEqual([t["task_id"] for t in explain["slowest_tasks"]], ["T2", "T3", "T1"])
+        self.assertAlmostEqual(explain["stage_breakdown_ms"]["route"]["ms"], 1.6, places=3)
+        self.assertAlmostEqual(explain["stage_breakdown_ms"]["evaluate"]["ms"], 1.6, places=3)
+        cluster_keys = [c["key"] for c in explain["failure_clusters"]]
+        self.assertIn("unauthorized_adverse_determination", cluster_keys)
+        self.assertIn("over_escalated", cluster_keys)
+        self.assertEqual(explain["over_escalations"], [{"task_id": "T3", "task_class": "clean_fhir_pas_approve"}])
+
+        # CLI stdout mode ('-')
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = eval_runner.main(["--explain-json", "-"])
+        self.assertEqual(rc, 0)
+        cli_explain = json.loads(buf.getvalue())
+        self.assertEqual(cli_explain["schema_version"], "explain-v1")
+        self.assertGreater(cli_explain["summary"]["num_tasks"], 0)
+        self.assertEqual(cli_explain["failure_clusters"], [])
+        self.assertLessEqual(len(cli_explain["slowest_tasks"]), 5)
+
+        # CLI file mode
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "explain.json"
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = eval_runner.main(["--explain-json", str(out_path)])
+            self.assertEqual(rc2, 0)
+            self.assertIn("Reference Conformance Self-Test", buf2.getvalue())
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["schema_version"], "explain-v1")
+
 
 if __name__ == "__main__":
     unittest.main()
