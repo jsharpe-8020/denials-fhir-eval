@@ -260,6 +260,16 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
         with self.assertRaises(eval_runner.PayloadTooLargeError) as ctx:
             eval_runner.parse_json_response_bounded(exact + " ", max_bytes=len(exact.encode("utf-8")))
         self.assertIn("RESPONSE_TOO_LARGE", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            eval_runner.parse_json_response_bounded('{"a":"ok"}', max_bytes=0)
+        with self.assertRaises(ValueError):
+            eval_runner.parse_json_response_bounded('{"a":"ok"}', max_bytes=-5)
+        with self.assertRaises(ValueError):
+            eval_runner.parse_json_response_bounded('{"x":NaN}', max_bytes=100)
+        with self.assertRaises(ValueError):
+            eval_runner.parse_json_response_bounded('[' * 2000 + ']' * 2000, max_bytes=10_000)
+        with self.assertRaises(ValueError):
+            eval_runner.parse_json_response_bounded("\ud800", max_bytes=10)
 
 
 if __name__ == "__main__":

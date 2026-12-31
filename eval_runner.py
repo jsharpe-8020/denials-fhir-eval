@@ -56,12 +56,26 @@ class PayloadTooLargeError(ValueError):
     """Raised when a raw JSON payload exceeds its configured UTF-8 byte ceiling."""
 
 
+def _reject_non_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant not allowed: {token}")
+
+
 def parse_json_response_bounded(raw: str, max_bytes: int = 262_144) -> Any:
     """Parse JSON while failing closed with an explicit RESPONSE_TOO_LARGE error above `max_bytes`."""
-    size = len(raw.encode("utf-8"))
-    if max_bytes > 0 and size > max_bytes:
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive integer (got {max_bytes!r})")
+    if len(raw) > max_bytes:
+        raise PayloadTooLargeError(f"RESPONSE_TOO_LARGE: payload exceeds {max_bytes} bytes")
+    try:
+        size = len(raw.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"invalid UTF-8 string in JSON payload: {exc}") from exc
+    if size > max_bytes:
         raise PayloadTooLargeError(f"RESPONSE_TOO_LARGE: payload is {size} bytes (cap {max_bytes})")
-    return json.loads(raw)
+    try:
+        return json.loads(raw, parse_constant=_reject_non_json_constant)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
 
 
 def validate_structured_tool_args(
