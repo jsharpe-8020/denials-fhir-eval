@@ -270,6 +270,19 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
             eval_runner.parse_json_response_bounded('[' * 2000 + ']' * 2000, max_bytes=10_000)
         with self.assertRaises(ValueError):
             eval_runner.parse_json_response_bounded("\ud800", max_bytes=10)
+        self.assertEqual(
+            eval_runner.parse_json_response_bounded('[' * 4 + '1' + ']' * 4, max_bytes=100, max_depth=4),
+            [[[[1]]]],
+        )
+        with self.assertRaises(ValueError):
+            eval_runner.parse_json_response_bounded('[' * 5 + '1' + ']' * 5, max_bytes=100, max_depth=4)
+        self.assertEqual(
+            eval_runner.parse_json_response_bounded('{"s":"' + '\\"' + '[' * 100 + '"}', max_bytes=200, max_depth=4),
+            {"s": '"' + '[' * 100},
+        )
+        for bad_depth in (0, -1, True):
+            with self.assertRaises(ValueError):
+                eval_runner.parse_json_response_bounded('{"a":1}', max_bytes=100, max_depth=bad_depth)
 
 
 if __name__ == "__main__":

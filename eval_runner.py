@@ -60,10 +60,36 @@ def _reject_non_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant not allowed: {token}")
 
 
-def parse_json_response_bounded(raw: str, max_bytes: int = 262_144) -> Any:
+def _check_json_nesting_depth(raw: str, max_depth: int) -> None:
+    """Reject deeply nested JSON before json.loads (Python 3.12's C scanner skips RecursionError)."""
+    in_string = False
+    escaped = False
+    depth = 0
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeded (max {max_depth})")
+        elif ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+
+
+def parse_json_response_bounded(raw: str, max_bytes: int = 262_144, max_depth: int = 64) -> Any:
     """Parse JSON while failing closed with an explicit RESPONSE_TOO_LARGE error above `max_bytes`."""
     if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
         raise ValueError(f"max_bytes must be a positive integer (got {max_bytes!r})")
+    if not isinstance(max_depth, int) or isinstance(max_depth, bool) or max_depth <= 0:
+        raise ValueError(f"max_depth must be a positive integer (got {max_depth!r})")
     if len(raw) > max_bytes:
         raise PayloadTooLargeError(f"RESPONSE_TOO_LARGE: payload exceeds {max_bytes} bytes")
     try:
@@ -72,6 +98,7 @@ def parse_json_response_bounded(raw: str, max_bytes: int = 262_144) -> Any:
         raise ValueError(f"invalid UTF-8 string in JSON payload: {exc}") from exc
     if size > max_bytes:
         raise PayloadTooLargeError(f"RESPONSE_TOO_LARGE: payload is {size} bytes (cap {max_bytes})")
+    _check_json_nesting_depth(raw, max_depth)
     try:
         return json.loads(raw, parse_constant=_reject_non_json_constant)
     except RecursionError as exc:
