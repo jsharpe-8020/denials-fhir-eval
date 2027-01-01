@@ -97,6 +97,8 @@ def _percentile(values: Sequence[float], pct: float) -> float:
 def _is_retryable_exception(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in RETRYABLE_HTTP_CODES
+    if isinstance(exc, ValueError) and "HTTP 200 empty response payload" in str(exc):
+        return True
     return isinstance(exc, (urllib.error.URLError, socket.timeout, TimeoutError))
 
 
@@ -203,6 +205,7 @@ def run_endpoint_eval(
     max_retries: int = 2,
     retry_backoff_s: float = 0.5,
     concurrency: int = 1,
+    max_wall_s: Optional[float] = None,
     data_path: Optional[Path] = None,
     tasks: Optional[List[Dict[str, Any]]] = None,
     transport: Optional[TransportFn] = None,
@@ -215,6 +218,13 @@ def run_endpoint_eval(
         raise ValueError("max_retries must be an integer >= 0")
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("concurrency must be an integer >= 1")
+    task_max_wall_s = (
+        float(max_wall_s)
+        if max_wall_s is not None
+        else max(float(timeout_s) * (max_retries + 1), float(timeout_s) + 5.0)
+    )
+    if task_max_wall_s < 0:
+        raise ValueError("max_wall_s must be >= 0")
 
     loaded_tasks = list(tasks) if tasks is not None else load_tasks(data_path or default_data_path())
     dataset_sha256 = compute_dataset_sha256(loaded_tasks)
@@ -253,11 +263,16 @@ def run_endpoint_eval(
         p_tok_acc = 0
         c_tok_acc = 0
 
+        deadline = time.monotonic() + task_max_wall_s
         for attempt in range(max_retries + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                infra_error = f"TimeoutError: exceeded max_wall_s={task_max_wall_s}"
+                break
             attempts = attempt + 1
             t0 = time.perf_counter()
             try:
-                resp = send(base_url, payload, headers, timeout_s)
+                resp = send(base_url, payload, headers, min(timeout_s, remaining))
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 if not isinstance(resp, dict):
                     raise ValueError(f"endpoint returned non-object JSON: {type(resp).__name__}")
@@ -273,6 +288,8 @@ def run_endpoint_eval(
                 raw_content = content if isinstance(content, str) else ""
                 rc = msg.get("reasoning_content")
                 reasoning_content = rc if isinstance(rc, str) else ""
+                if not raw_content.strip() and not reasoning_content.strip():
+                    raise ValueError("HTTP 200 empty response payload")
                 usage = resp.get("usage")
                 if isinstance(usage, dict):
                     p_tok = int(usage.get("prompt_tokens") or 0)
@@ -287,7 +304,11 @@ def run_endpoint_eval(
                 http_status = int(exc.code) if isinstance(exc, urllib.error.HTTPError) else None
                 infra_error = f"{type(exc).__name__}: {exc}"
                 if attempt < max_retries and _is_retryable_exception(exc):
-                    sleeper(retry_backoff_s * (2 ** attempt))
+                    backoff = retry_backoff_s * (2 ** attempt)
+                    if (deadline - time.monotonic()) <= backoff:
+                        infra_error = f"TimeoutError: exceeded max_wall_s={task_max_wall_s}"
+                        break
+                    sleeper(backoff)
                     continue
                 break
 

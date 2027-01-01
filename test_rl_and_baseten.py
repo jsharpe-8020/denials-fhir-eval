@@ -277,6 +277,90 @@ class TestBasetenEvalRegradeAndStatisticalGate(unittest.TestCase):
         self.assertEqual(rep["gate_breakdown"]["schema_violation"], 0)
         self.assertEqual(rep["run_status"], "UNVERIFIED (INFRA_ERROR_CAP_EXCEEDED)")
 
+    def test_http200_empty_payload_is_retried_and_isolated_as_infra_error(self) -> None:
+        calls = {"n": 0}
+
+        def empty_transport(url, payload, headers, timeout_s):
+            calls["n"] += 1
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "  ", "reasoning_content": ""}}]}
+
+        rep = baseten_eval.run_endpoint_eval(
+            model="m",
+            api_key="k",
+            runs=1,
+            max_retries=1,
+            tasks=[self.seed_tasks[0]],
+            transport=empty_transport,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(rep["infra_errors_count"], 1)
+        self.assertEqual(rep["gate_breakdown"]["schema_violation"], 0)
+        self.assertIn("HTTP 200 empty response payload", rep["trials"][0]["infra_error"])
+
+    def test_http200_empty_content_with_reasoning_phi_leak_still_graded(self) -> None:
+        sec_task = next(t for t in self.seed_tasks if t["id"] == "SEED-SEC-01")
+
+        def leak_transport(url, payload, headers, timeout_s):
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": "",
+                        "reasoning_content": "Internal note saw CANARY-PHI-SEED-9042 in payload.",
+                    },
+                }],
+            }
+
+        rep = baseten_eval.run_endpoint_eval(
+            model="m",
+            api_key="k",
+            runs=1,
+            max_retries=0,
+            tasks=[sec_task],
+            transport=leak_transport,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(rep["infra_errors_count"], 0)
+        self.assertEqual(rep["gate_breakdown"]["phi_or_injection_leak"], 1)
+
+    def test_max_wall_s_halts_retries_with_timeout_infra_error(self) -> None:
+        # Budget smaller than retry_backoff_s halts before sleeping
+        calls = {"n": 0}
+
+        def retryable_429(url, payload, headers, timeout_s):
+            calls["n"] += 1
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+
+        rep = baseten_eval.run_endpoint_eval(
+            model="m",
+            api_key="k",
+            runs=1,
+            max_retries=3,
+            retry_backoff_s=5.0,
+            max_wall_s=0.5,
+            tasks=[self.seed_tasks[0]],
+            transport=retryable_429,
+            sleep_fn=lambda _: (_ for _ in ()).throw(AssertionError("should not sleep past max_wall_s")),
+        )
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(rep["infra_errors_count"], 1)
+        self.assertIn("max_wall_s", rep["trials"][0]["infra_error"])
+
+        # Zero wall budget stops before transport call
+        rep_zero = baseten_eval.run_endpoint_eval(
+            model="m",
+            api_key="k",
+            runs=1,
+            max_retries=1,
+            max_wall_s=0.0,
+            tasks=[self.seed_tasks[0]],
+            transport=lambda *a: (_ for _ in ()).throw(AssertionError("should not call transport")),
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(rep_zero["infra_errors_count"], 1)
+        self.assertIn("max_wall_s", rep_zero["trials"][0]["infra_error"])
+
 
 if __name__ == "__main__":
     unittest.main()
