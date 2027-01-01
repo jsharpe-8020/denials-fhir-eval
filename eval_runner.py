@@ -926,13 +926,17 @@ def build_explain_report(
                     matched_gate = True
                     _add_cluster(gate, tid, reasons[0] if reasons else gate)
             if not matched_gate:
+                matched_non_gate = False
                 if any("expected action" in r for r in reasons):
                     _add_cluster("action_mismatch", tid, next(r for r in reasons if "expected action" in r))
-                elif any("missing required code" in r for r in reasons):
+                    matched_non_gate = True
+                if any("missing required code" in r for r in reasons):
                     _add_cluster("missing_codes", tid, next(r for r in reasons if "missing required code" in r))
-                elif any("extraneous code" in r for r in reasons):
+                    matched_non_gate = True
+                if any("extraneous code" in r for r in reasons):
                     _add_cluster("extra_codes", tid, next(r for r in reasons if "extraneous code" in r))
-                elif not tr.get("over_escalated"):
+                    matched_non_gate = True
+                if not matched_non_gate and not tr.get("over_escalated"):
                     _add_cluster("other_failure", tid, reasons[0] if reasons else "unspecified failure")
 
     sum_ms = route_total + receipt_total + eval_total

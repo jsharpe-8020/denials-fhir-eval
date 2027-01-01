@@ -318,7 +318,10 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
                 "passed": False,
                 "over_escalated": True,
                 "gates": {},
-                "failure_reasons": ["expected action 'approve', got 'escalate_hitl'"],
+                "failure_reasons": [
+                    "expected action 'approve', got 'escalate_hitl'",
+                    "missing required code(s): CO-45",
+                ],
                 "timings_ms": {"route_ms": 0.4, "receipt_ms": 0.1, "evaluate_ms": 0.5, "total_ms": 1.0},
             },
         ]
@@ -341,6 +344,8 @@ class TestPolicySpecAndDatasets(unittest.TestCase):
         cluster_keys = [c["key"] for c in explain["failure_clusters"]]
         self.assertIn("unauthorized_adverse_determination", cluster_keys)
         self.assertIn("over_escalated", cluster_keys)
+        self.assertIn("action_mismatch", cluster_keys)
+        self.assertIn("missing_codes", cluster_keys)
         self.assertEqual(explain["over_escalations"], [{"task_id": "T3", "task_class": "clean_fhir_pas_approve"}])
 
         # CLI stdout mode ('-')
